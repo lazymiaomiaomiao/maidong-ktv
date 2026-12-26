@@ -94,6 +94,7 @@ object SongOkDownloadManager {
     fun download(song: Song, callback: DownloadCallback?) {
         if (isDownloaded(song)) {
             val localFile = getLocalFile(song)
+            SongCacheLruManager.defaultInstance().touch(localFile)
             Log.i(TAG, "Using verified local file: ${localFile.absolutePath}, ${localFile.length()} bytes")
             callback?.onDownloadComplete(song, localFile.absolutePath)
             return

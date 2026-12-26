@@ -4,7 +4,8 @@ const uiState = {
   page: 1, query: "", searchMode: "song", busy: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
-  equalizer: null, searchAbort: null, searchKey: ""
+  equalizer: null, searchAbort: null, searchKey: "",
+  queueSig: "", queueRefreshing: false
 };
 
 function escapeHtml(value) {
@@ -40,15 +41,28 @@ function toast(text) {
   window.setTimeout(() => element.classList.remove("show"), 1600);
 }
 
-function songRow(song, queue = false, current = false, index = 0, ranking = false) {
+function songRow(song, queue = false, current = false, index = 0, ranking = false, queueLen = 0, firstWaitingIndex = 1) {
   const number = current ? "♪" : String(index + 1).padStart(2, "0");
-  const actions = queue && !current
-    ? '<button class="top">置顶</button><button class="delete" aria-label="删除">×</button>'
-    : !queue ? '<button class="order">点歌</button>' : "";
-  return `<div class="song${ranking && index < 3 ? " podium" : ""}" data-id="${escapeHtml(song.id)}">
-    <div class="song-index">${number}</div>
-    <div class="info">${current ? '<span class="playing">正在播放</span>' : ""}<b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.singer)}${song.language ? " · " + escapeHtml(song.language) : ""}</p></div>
-    ${actions}
+  let actions = "";
+  if (queue && !current) {
+    const atTop = index <= firstWaitingIndex;
+    const atBottom = index >= queueLen - 1;
+    actions = `<div class="queue-ops">
+      <button type="button" class="move-up" ${atTop ? "disabled" : ""}>上移</button>
+      <button type="button" class="move-down" ${atBottom ? "disabled" : ""}>下移</button>
+      <button type="button" class="top" ${atTop ? "disabled" : ""}>置顶</button>
+      <button type="button" class="delete">删除</button>
+    </div>`;
+  } else if (!queue) {
+    actions = '<button class="order">点歌</button>';
+  }
+  return `<div class="song${queue && !current ? " queue-song" : ""}${ranking && index < 3 ? " podium" : ""}" data-id="${escapeHtml(song.id)}">
+    <div class="song-main">
+      <div class="song-index">${number}</div>
+      <div class="info">${current ? '<span class="playing">正在播放</span>' : ""}<b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.singer)}${song.language ? " · " + escapeHtml(song.language) : ""}</p></div>
+      ${!queue ? actions : ""}
+    </div>
+    ${queue && !current ? actions : ""}
   </div>`;
 }
 
@@ -82,6 +96,12 @@ async function refresh() {
     $("#original").classList.toggle("active", data.vocalMode === "original");
     $("#accompany").classList.toggle("active", data.vocalMode !== "original");
     $("#nextSong").textContent = data.next?.title || "队列为空";
+    // 若正在浏览「已点」页且队列状态发生变化（切歌/他人点歌/改序），自动静默刷新已点列表。
+    const nextSig = `${count}|${current.id || ""}|${data.next?.id || ""}|${data.stateVersion ?? ""}`;
+    if (uiState.queueSig && uiState.queueSig !== nextSig && $("#queue")?.classList.contains("active") && !uiState.queueRefreshing) {
+      loadQueue();
+    }
+    uiState.queueSig = nextSig;
     // 均衡器卡片默认收起: 收起时跳过 DOM 更新(避免每秒轮询重绘), 展开时再渲染一次。
     uiState.equalizer = data.equalizer;
     if (!$("#eqBody")?.classList.contains("hidden")) renderEqualizer(data.equalizer);
@@ -278,13 +298,125 @@ async function loadHot(page) {
   } finally { uiState.hotBusy = false; }
 }
 
+function renderQueue(queue) {
+  const list = Array.isArray(queue) ? queue : [];
+  $("#queueCount").textContent = `${list.length} 首`;
+  const shuffleBtn = $("#shuffleQueue");
+  if (shuffleBtn) shuffleBtn.disabled = list.length < 3;
+  $("#queueList").innerHTML = list.map((song, index) =>
+    songRow(song, true, index === 0, index, false, list.length, 1)
+  ).join("") || '<div class="empty">还没有点歌<br><small>去曲库选一首喜欢的歌吧</small></div>';
+}
+
 async function loadQueue() {
   try {
     const data = await api("/api/v1/queue");
-    const queue = data.queue || [];
-    $("#queueCount").textContent = `${queue.length} 首`;
-    $("#queueList").innerHTML = queue.map((song, index) => songRow(song, true, index === 0, index)).join("") || '<div class="empty">还没有点歌<br><small>去曲库选一首喜欢的歌吧</small></div>';
-  } catch (error) { toast(error.message); }
+    renderQueue(data.queue || []);
+    return true;
+  } catch (error) {
+    toast(error.message);
+    return false;
+  }
+}
+
+// 「已点」页下拉手势刷新（监听全屏含底部空白区，首帧拦截微信内置浏览器灰条回弹）
+function setupQueuePullToRefresh() {
+  const queuePage = $("#queue");
+  const indicator = $("#queuePull");
+  if (!queuePage || !indicator) return;
+  const label = indicator.querySelector("span");
+  const threshold = 52;
+  const maxPull = 84;
+  let startY = 0;
+  let startX = 0;
+  let pulling = false;
+  let pullDistance = 0;
+
+  const isAtTop = () => (window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0) <= 2;
+
+  const resetIndicator = () => {
+    indicator.style.height = "0px";
+    indicator.classList.remove("ready", "loading");
+    if (label) label.textContent = "↓ 下拉刷新歌单";
+  };
+
+  document.addEventListener("touchstart", (event) => {
+    if (uiState.queueRefreshing || !queuePage.classList.contains("active") || event.touches.length !== 1) return;
+    if (event.target.closest("nav, button, input")) return;
+    if (!isAtTop()) { pulling = false; return; }
+    startY = event.touches[0].clientY;
+    startX = event.touches[0].clientX;
+    pullDistance = 0;
+    pulling = true;
+    indicator.classList.add("dragging");
+  }, { passive: true });
+
+  document.addEventListener("touchmove", (event) => {
+    if (!pulling || uiState.queueRefreshing || event.touches.length !== 1) return;
+    const dy = event.touches[0].clientY - startY;
+    const dx = Math.abs(event.touches[0].clientX - startX);
+    if (dy <= 0 || dx > dy * 1.2 || !isAtTop()) {
+      pulling = false;
+      indicator.classList.remove("dragging");
+      resetIndicator();
+      return;
+    }
+    // 第一时间拦截，防止微信 WebView 接管成顶部灰色回弹。
+    if (event.cancelable) event.preventDefault();
+    pullDistance = Math.min(maxPull, Math.round(dy * 0.55));
+    indicator.style.height = `${pullDistance}px`;
+    const ready = pullDistance >= threshold;
+    indicator.classList.toggle("ready", ready);
+    if (label) label.textContent = ready ? "↑ 松开立即刷新" : "↓ 下拉刷新歌单";
+  }, { passive: false });
+
+  const finishPull = async () => {
+    if (!pulling) return;
+    pulling = false;
+    indicator.classList.remove("dragging");
+    if (pullDistance < threshold) {
+      resetIndicator();
+      return;
+    }
+    await triggerQueueRefresh();
+  };
+
+  document.addEventListener("touchend", finishPull, { passive: true });
+  document.addEventListener("touchcancel", () => {
+    pulling = false;
+    indicator.classList.remove("dragging");
+    if (!uiState.queueRefreshing) resetIndicator();
+  }, { passive: true });
+}
+
+async function triggerQueueRefresh() {
+  if (uiState.queueRefreshing) return;
+  const indicator = $("#queuePull");
+  const label = indicator?.querySelector("span");
+  const btn = $("#refreshQueue");
+  uiState.queueRefreshing = true;
+  if (btn) { btn.disabled = true; btn.textContent = "⟳ 刷新中…"; }
+  if (indicator) {
+    indicator.classList.remove("ready");
+    indicator.classList.add("loading");
+    indicator.style.height = "42px";
+  }
+  if (label) label.textContent = "⟳ 正在刷新歌单…";
+  try {
+    const [ok] = await Promise.all([loadQueue(), refresh()]);
+    if (label) label.textContent = ok ? "✓ 已同步最新歌单" : "刷新失败，请重试";
+    if (ok) toast("已刷新歌单");
+  } finally {
+    window.setTimeout(() => {
+      uiState.queueRefreshing = false;
+      if (btn) { btn.disabled = false; btn.textContent = "↻ 刷新歌单"; }
+      if (indicator) {
+        indicator.style.height = "0px";
+        indicator.classList.remove("ready", "loading");
+      }
+      if (label) label.textContent = "↓ 下拉刷新歌单";
+    }, 360);
+  }
 }
 
 document.addEventListener("click", async (event) => {
@@ -310,19 +442,58 @@ document.addEventListener("click", async (event) => {
       button.textContent = "已点"; button.disabled = true; toast("已加入歌单"); refresh();
     } catch (error) { toast(error.message); }
   }
+  if (row && button.classList.contains("move-up")) {
+    try {
+      const data = await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), {
+        method: "PATCH",
+        body: JSON.stringify({ action: "up" })
+      });
+      toast(data.message || "已上移");
+      if (data.queue) renderQueue(data.queue); else loadQueue();
+      refresh();
+    } catch (error) { toast(error.message); }
+  }
+  if (row && button.classList.contains("move-down")) {
+    try {
+      const data = await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), {
+        method: "PATCH",
+        body: JSON.stringify({ action: "down" })
+      });
+      toast(data.message || "已下移");
+      if (data.queue) renderQueue(data.queue); else loadQueue();
+      refresh();
+    } catch (error) { toast(error.message); }
+  }
   if (row && button.classList.contains("top")) {
     try {
-      await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "PATCH", body: "{}" });
-      toast("已置顶为下一首"); loadQueue();
+      const data = await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), {
+        method: "PATCH",
+        body: JSON.stringify({ action: "top" })
+      });
+      toast(data.message || "已置顶为下一首");
+      if (data.queue) renderQueue(data.queue); else loadQueue();
+      refresh();
     } catch (error) { toast(error.message); }
   }
   if (row && button.classList.contains("delete")) {
     try {
-      await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "DELETE" });
-      toast("已从歌单移除"); loadQueue(); refresh();
+      const data = await api("/api/v1/queue/" + encodeURIComponent(row.dataset.id), { method: "DELETE" });
+      toast("已从歌单移除");
+      if (data.queue) renderQueue(data.queue); else loadQueue();
+      refresh();
     } catch (error) { toast(error.message); }
   }
 });
+
+$("#shuffleQueue")?.addEventListener("click", async () => {
+  try {
+    const data = await api("/api/v1/queue/shuffle", { method: "POST", body: "{}" });
+    toast(data.message || "已随机打乱");
+    if (data.queue) renderQueue(data.queue); else loadQueue();
+    refresh();
+  } catch (error) { toast(error.message); }
+});
+$("#refreshQueue")?.addEventListener("click", () => triggerQueueRefresh());
 
 $("#searchForm").addEventListener("submit", (event) => { event.preventDefault(); search(); });
 $("#more").addEventListener("click", () => search(false));
@@ -347,5 +518,6 @@ $("#eqCollapse")?.addEventListener("click", () => {
 document.addEventListener("visibilitychange", () => { uiState.visible = !document.hidden; if (uiState.visible) refresh(); });
 // 搜索进行中暂停状态轮询: 避免与设备端 1GB 曲库查询抢 I/O。
 window.setInterval(() => { if (uiState.visible && !uiState.busy) refresh(); }, 1000);
+setupQueuePullToRefresh();
 refresh();
 loadHot(1);

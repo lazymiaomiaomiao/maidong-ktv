@@ -40,10 +40,6 @@ class KtvJsBridge(context: Context) {
         private const val TAG = "KtvJsBridge"
         private const val JS_FILE = "mobile/ktv_api.js"
         private const val CACHE_FILE = "ktv_api_cache.js"
-        // 热更新脚本地址(Gitea 主仓库; raw 规范路径为 /raw/branch/<分支>/<文件>)
-        private const val REMOTE_JS_URL =
-            "http://ck.ac19.cn:6699/admin/maidong-ktv/raw/branch/master/app/src/main/assets/mobile/ktv_api.js"
-        private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
         private const val JS_REQUEST_TIMEOUT_MS = 180_000
         /** WebView 初始化看门狗：超过这个时间还没就绪就判定本机 WebView 不可用。 */
         private const val BRIDGE_INIT_TIMEOUT_MS = 20_000L
@@ -104,11 +100,10 @@ class KtvJsBridge(context: Context) {
                 return@post
             }
             try {
-                val cached = File(appContext.filesDir, CACHE_FILE)
-                val cachedScript = cached.takeIf(::isValidScript)?.readText(Charsets.UTF_8)
-                loadedFromCache = cachedScript != null
-                createWebView(cachedScript ?: readAssetScript(), callback)
-                updateCache(cached)
+                // 家用纯净版：禁用远程 JS 热更新，始终加载打包在 APK 内的本地 ktv_api.js，并清理旧缓存。
+                runCatching { File(appContext.filesDir, CACHE_FILE).delete() }
+                loadedFromCache = false
+                createWebView(readAssetScript(), callback)
                 // 看门狗：onPageFinished 一直不回调（WebView 静默失效）时给出**明确原因**。
                 // 否则远程日志里只会看到反复的「15s 未就绪」，不知道卡在哪一步。
                 mainHandler.postDelayed({
@@ -307,61 +302,6 @@ class KtvJsBridge(context: Context) {
 
     private fun readAssetScript(): String =
         appContext.assets.open(JS_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
-
-    private fun isValidScript(file: File): Boolean =
-        runCatching {
-            file.isFile && file.length() in 1_001..500_000 &&
-                file.readText(Charsets.UTF_8).let {
-                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 9")
-                }
-        }.getOrDefault(false)
-
-    /** 下载成功后原子替换缓存；新脚本在下次启动时生效。 */
-    private fun updateCache(cacheFile: File) {
-        Thread({
-            val tempFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            try {
-                val connection = (URL(REMOTE_JS_URL).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 15_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "KTV-Updater/2.0")
-                }
-                try {
-                    if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                        throw IllegalStateException("HTTP ${connection.responseCode}")
-                    }
-                    val declaredLength = connection.contentLengthCompat()
-                    require(declaredLength < 0 || declaredLength <= MAX_RESPONSE_BYTES) { "JS file is too large" }
-                    val bytes = connection.inputStream.use { it.readBytes() }
-                    require(bytes.size <= MAX_RESPONSE_BYTES) { "JS file is too large" }
-                    val script = String(bytes, StandardCharsets.UTF_8)
-                    require(
-                        script.length > 1000 && script.contains("KtvApi") &&
-                            script.contains("KTV_BRIDGE_API: 9"),
-                    ) { "Invalid or incompatible JS file" }
-                    tempFile.writeText(script, Charsets.UTF_8)
-                    if (!tempFile.renameTo(cacheFile)) {
-                        cacheFile.writeText(script, Charsets.UTF_8)
-                        tempFile.delete()
-                    }
-                    Log.i(TAG, "JS cache updated from Gitea (${script.length} chars)")
-                    // 启动后刚拉到的新版本直接生效；若已有请求在执行，则留到下次启动。
-                    mainHandler.post {
-                        if (ready && callbacks.isEmpty() && !destroyed) {
-                            loadedFromCache = true
-                            createWebView(script) { ok -> Log.i(TAG, "Hot-reloaded JS: $ok") }
-                        }
-                    }
-                } finally {
-                    connection.disconnect()
-                }
-            } catch (error: Throwable) {
-                tempFile.delete()
-                Log.w(TAG, "JS update failed: ${error.message}")
-            }
-        }, "ktv-js-updater").start()
-    }
 
     private fun wrapHtml(script: String): String {
         val escaped = script.replace("</script", "<\\/script", ignoreCase = true)

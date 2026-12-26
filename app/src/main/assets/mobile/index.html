@@ -78,8 +78,13 @@
       </section>
 
       <section id="queue" class="page">
+        <div id="queuePull" class="pull-indicator" aria-live="polite"><span>↓ 下拉刷新歌单</span></div>
         <div class="page-heading queue-heading"><div><p>PLAY QUEUE</p><h2>已点歌单</h2></div><span id="queueCount">0 首</span></div>
-        <div class="queue-tip"><span>i</span>置顶歌曲将排在当前歌曲之后</div><div id="queueList" class="list"></div>
+        <div class="queue-actions-bar">
+          <button id="shuffleQueue" type="button" class="shuffle-btn">⇄ 随机打乱</button>
+          <button id="refreshQueue" type="button" class="refresh-btn">↻ 刷新歌单</button>
+        </div>
+        <div class="queue-tip"><span>i</span>置顶、上移、下移与随机打乱仅调整待播歌曲顺序</div><div id="queueList" class="list"></div>
       </section>
     </main>
 

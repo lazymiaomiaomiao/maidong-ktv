@@ -191,7 +191,14 @@ class MainActivity : AppCompatActivity() {
     }
     private var mobileQrOverlay: View? = null
     private var fullScreenQrOverlay: View? = null
-    /** 播放页面右上角「网络未连接」提示。 */
+    /** 纯净全屏舞台：无歌曲播放时的居中待机提示与下载进度浮层。 */
+    private var stageIdleOverlay: View? = null
+    private var stageIdleUrlText: TextView? = null
+    private var stageDownloadOverlay: View? = null
+    private var stageDownloadStatus: TextView? = null
+    private var stageDownloadBar: ProgressBar? = null
+    private var lastBackPressedAtMs: Long = 0L
+    /** 播放页面左上/右上「网络未连接」提示。 */
     private var fullScreenNetworkBadge: TextView? = null
     private var updateCheckStarted = false
     private var compactUi = false
@@ -540,22 +547,28 @@ class MainActivity : AppCompatActivity() {
                     .showForTv(DialogInterface.BUTTON_POSITIVE)
             }
         }
-        // 初始化新布局的 UI 组件
+        // 初始化新布局的 UI 组件，并直接进入纯全屏 MV 舞台（隐藏所有冗余点歌/菜单栏）
         initTvLayout()
-        val startupSong = restoredState.currentSong ?: orderQueue!!.firstOrNull()
-        startupSong?.let { restoredSong ->
-            play(restoredSong)
-            updateBottomBar(restoredSong, true)
-        } ?: run {
-            // 启动时没有恢复的播放与已点歌曲: 曲库就绪后自动随机播放本地已下载歌曲
-            // (与"点歌列表播放完毕自动随机本地歌曲"同一逻辑), 避免开机后空白等待。
-            startupRandomPending = true
+        enableMinimalStageUi()
+        loopOne = false
+        startupRandomPending = false
+        val startupSong = orderQueue!!.firstOrNull()
+        if (startupSong != null) {
+            play(startupSong)
+            updateBottomBar(startupSong, true)
+        } else {
+            currentSong = null
+            playWhenPrepared = false
         }
         // Keep initialization on the loading state until the external catalog is ready.
         SongApiClient.init(this)  // 主线程初始化 JS Bridge
         initializeDatabase()
         startRemoteServer()
-        updateMobileQrOverlay()
+        showFullScreenPlayer()
+        updateFullScreenQrOverlay()
+        main.postDelayed({ updateFullScreenQrOverlay() }, 800L)
+        // 启动后异步执行一次 1GB 本地歌曲缓存 LRU 裁剪。
+        enforceStorageReserve()
         // 广告过滤已按需求全部移除: 启动时不再清理任何"注入广告副本"本地文件。
         // 预热公放候选缓存（独立守护线程 + 内部超时），让之后的「切歌 → 公放」零 I/O。
         // 延后一点避开曲库加载/启动高峰，但不影响正确性：预热完成前切歌会走安全兜底路径。
@@ -569,7 +582,7 @@ class MainActivity : AppCompatActivity() {
         sendDeviceHeartbeat(boot = true)
         main.postDelayed(ktvHeartbeatRunnable, HEARTBEAT_INTERVAL_MS)
         main.post(lyricTicker)
-        main.postDelayed({ checkAppUpdate(false) }, 2500L)
+        // 家用纯净版：已禁用启动时自动请求第三方 Gitea 检查更新。
         // 电视/投影等设备: 请求麦克风权限并保持输入占用, 否则麦克风声音不会输出到扬声器。
         main.postDelayed({ requestMicActivation() }, 4000L)
     }
@@ -724,13 +737,9 @@ class MainActivity : AppCompatActivity() {
                         showHomePage()
                         if (usedOldDatabase && bootstrapError != null) toast("曲库更新失败，已使用本地曲库")
                         if (catalogRefreshPending) refreshCurrentCatalogPage()
-                        // 启动自动随机播放: 仅当启动时无恢复播放/空队列且允许顺序播放时触发一次。
-                        if (startupRandomPending) {
-                            startupRandomPending = false
-                            if (autoNext && orderQueue!!.isEmpty() && currentSong == null) {
-                                main.postDelayed({ playRandomLocalSong(startup = true) }, 600L)
-                            }
-                        }
+                        // 纯队列播放模式：没歌时保持停播待机画面，不再自动随机播放本地歌曲。
+                        startupRandomPending = false
+                        updateStageIdleVisibility()
                     }
                 } else {
                     val reason = bootstrapError?.message.orEmpty().ifBlank { "未找到可用曲库" }
@@ -2432,15 +2441,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 进入全屏播放界面。
-     * 
-     * 
-     * 加载 [FullScreenPlayerFragment] 到 `R.id.container` 容器,
-     * 替换当前 MainFragment,并加入回退栈以便返回。
+     * 隐藏除全屏 MV 舞台之外的所有电视端浏览/导航界面（顶栏、底栏、首页三列、子页面外壳）。
+     */
+    private fun enableMinimalStageUi() {
+        main.removeCallbacks(homeBannerRunnable)
+        findViewById<View?>(R.id.layout_root)?.setBackgroundColor(Color.rgb(10, 7, 20))
+        findViewById<View?>(R.id.top_bar)?.visibility = View.GONE
+        findViewById<View?>(R.id.bottom_bar)?.visibility = View.GONE
+        findViewById<View?>(R.id.content_frame)?.visibility = View.GONE
+        homeLayout?.visibility = View.GONE
+        findViewById<View?>(R.id.main_layout)?.visibility = View.GONE
+        mobileQrOverlay?.visibility = View.GONE
+        playerTouchOverlay?.visibility = View.GONE
+        playerFocusBorder?.visibility = View.GONE
+    }
+
+    /**
+     * 进入极简全屏 MV 舞台界面：
+     * - 底层：100% 全屏 MV 视频画面；
+     * - 右上角：常驻手机点歌二维码（永不自动隐藏）；
+     * - 左上角：极简半透明当前/下首歌曲提示 + 断网角标；
+     * - 居中：仅无歌待机时显示扫码引导；下载新歌时底部显示轻量进度条。
      */
     fun showFullScreenPlayer() {
         if (player == null) player = videoBackground
-        if (isFullScreen || player == null || fullScreenContainer == null) return
+        if (isFullScreen || player == null || fullScreenContainer == null) {
+            if (isFullScreen) {
+                expandPlayerToFullScreen()
+                updateFullScreenQrOverlay()
+                updateStageIdleVisibility()
+            }
+            return
+        }
         main.removeCallbacks(autoFullscreenRunnable)
         playerReturnSurface = player
         playerReturnHost = activePlayerHost
@@ -2448,23 +2480,85 @@ class MainActivity : AppCompatActivity() {
 
         fullScreenContainer!!.removeAllViews()
         fullScreenContainer!!.setBackgroundColor(Color.TRANSPARENT)
-        fullScreenContainer!!.setOnClickListener {
-            setFullScreenChromeVisible(!fullScreenChromeVisible)
-        }
+        fullScreenContainer!!.setOnClickListener(null)
 
+        // 1. 全屏待机画面（放在最底层：当前没歌时铺满整屏展示舞台图片与扫码提示，开唱自动隐藏）
+        val idleBox = FrameLayout(this).apply {
+            setBackgroundColor(Color.rgb(9, 6, 22))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.bg_stage_idle)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "当前暂无已点歌曲"
+            }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+            val textPanel = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(28), dp(22), dp(28), dp(22))
+                addView(TextView(this@MainActivity).apply {
+                    text = "当前暂无已点歌曲"
+                    textSize = if (compactUi) 24f else 32f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    setShadowLayer(8f, 0f, 3f, Color.argb(220, 0, 0, 0))
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(TextView(this@MainActivity).apply {
+                    text = "请用手机扫描右上角二维码点歌"
+                    textSize = if (compactUi) 15f else 18f
+                    setTextColor(Color.rgb(255, 226, 148))
+                    setShadowLayer(6f, 0f, 2f, Color.argb(200, 0, 0, 0))
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(10), 0, dp(14))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                val urlHint = TextView(this@MainActivity).apply {
+                    text = remoteUrl().ifBlank { "请确保设备与手机在同一 Wi-Fi" }
+                    textSize = if (compactUi) 12f else 14f
+                    setTextColor(Color.argb(225, 218, 228, 255))
+                    gravity = Gravity.CENTER
+                    setPadding(dp(16), dp(6), dp(16), dp(6))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(18).toFloat()
+                        setColor(Color.argb(120, 14, 10, 30))
+                        setStroke(dp(1), Color.argb(65, 255, 255, 255))
+                    }
+                }
+                stageIdleUrlText = urlHint
+                addView(urlHint, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            addView(
+                textPanel,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                ).apply {
+                    // 舞台图左侧是聚光灯麦克风，文案略微向右偏移让画面更均衡。
+                    leftMargin = dp(if (compactUi) 96 else 180)
+                },
+            )
+        }
+        TvFocusStyler.suppressFill(idleBox)
+        fullScreenContainer!!.addView(
+            idleBox,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        stageIdleOverlay = idleBox
+
+        // 2. 左上角极简歌曲提示 + 断网角标（为右上角常驻二维码留出足够右边距）
         val header = LinearLayout(this)
-        header.setGravity(Gravity.CENTER_VERTICAL)
-        header.setPadding(dp(12), dp(4), dp(12), dp(4))
+        header.orientation = LinearLayout.HORIZONTAL
+        header.gravity = Gravity.CENTER_VERTICAL
+        header.setPadding(dp(16), dp(10), dp(164), dp(6))
         header.setBackgroundColor(Color.TRANSPARENT)
-        val logo = ImageView(this)
-        logo.setImageResource(R.drawable.ktv_logo)
-        logo.setScaleType(ImageView.ScaleType.FIT_CENTER)
-        header.addView(logo, LinearLayout.LayoutParams(dp(42), dp(42)))
-        val song = label(currentAndNextText(), 18, Color.WHITE)
+        val song = label(currentAndNextText(), if (compactUi) 15 else 17, Color.WHITE).apply {
+            setShadowLayer(4f, 0f, 1.5f, Color.argb(220, 0, 0, 0))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         fullScreenSongInfo = song
-        header.addView(song, LinearLayout.LayoutParams(0, dp(48), 1f))
-        // 播放页面右上角「网络未连接」提示(仅断网时显示, 网络恢复自动消失)。
-        val networkBadge = label("● 网络未连接", 14, Color.WHITE).apply {
+        header.addView(song, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val networkBadge = label("● 网络未连接", 13, Color.WHITE).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 cornerRadius = dp(11).toFloat()
@@ -2477,211 +2571,101 @@ class MainActivity : AppCompatActivity() {
         fullScreenNetworkBadge = networkBadge
         header.addView(
             networkBadge,
-            LinearLayout.LayoutParams(dp(if (compactUi) 108 else 124), dp(28)).apply { marginEnd = dp(8) },
+            LinearLayout.LayoutParams(dp(if (compactUi) 104 else 118), dp(26)).apply { marginStart = dp(10) },
         )
-        val back = label("返回", 15, Color.WHITE)
-        back.setGravity(Gravity.CENTER)
-        back.setBackgroundResource(R.drawable.bg_btn_glass)
-        back.setOnClickListener(View.OnClickListener { v: View? -> exitFullScreenPlayer() })
-        back.visibility = View.GONE
-        header.addView(back, LinearLayout.LayoutParams(dp(76), dp(36)))
-        val headerParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(52), Gravity.TOP
-        )
-        fullScreenContainer!!.addView(header, headerParams)
-
-        val controls = LinearLayout(this)
-        controls.orientation = LinearLayout.HORIZONTAL
-        controls.gravity = Gravity.CENTER
-        controls.clipChildren = false
-        controls.clipToPadding = false
-        controls.setPadding(dp(12), dp(5), dp(12), dp(5))
-        // 半透明深色圆角底衬: 保证图标/文字压在明亮 MV 画面上也清晰可读。
-        controls.background = GradientDrawable().apply {
-            cornerRadius = dp(14).toFloat()
-            setColor(Color.argb(135, 0, 0, 0))
-        }
-        val controlItems = ArrayList<View>(7)
-
-        // 右上角扫码二维码浮层宽约 88/106dp 且高程更高, 会盖住控制行右端;
-        // 两侧对称预留相同宽度(保持整行视觉居中), 屏幕放不下时等比收窄每个按钮,
-        // 保证 7 个控制项完整可见、整行居中、永不与二维码重叠。
-        // 40dp = 行内边距 16 + 6 个按钮间 margin 24。
-        val qrReserve = dp(if (compactUi) 94 else 112)
-        val screenW = fullScreenContainer?.width?.takeIf { it > 0 }
-            ?: resources.displayMetrics.widthPixels
-        val controlItemW = minOf(
-            dp(78),
-            (screenW - qrReserve * 2 - dp(40)) / 7,
-        ).coerceAtLeast(dp(52))
-
-        fun addControl(iconRes: Int, text: String, action: () -> Unit): Pair<TextView, ImageView> {
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                isFocusable = true
-                isFocusableInTouchMode = true
-                setBackgroundColor(Color.TRANSPARENT)
-                id = View.generateViewId()
-                clipChildren = false
-                clipToPadding = false
-            }
-            val icon = ImageView(this).apply {
-                setImageResource(iconRes)
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-                alpha = 0.95f
-            }
-            val caption = label(text, if (compactUi) 13 else 14, Color.WHITE).apply {
-                gravity = Gravity.CENTER
-                maxLines = 1
-                includeFontPadding = false
-                setPadding(0, 0, 0, 0)
-            }
-            item.addView(icon, LinearLayout.LayoutParams(dp(28), dp(30)))
-            item.addView(caption, LinearLayout.LayoutParams(-1, dp(24)))
-            item.setOnClickListener {
-                action()
-                if (isFullScreen) setFullScreenChromeVisible(true)
-            }
-            installPressFeedback(item)
-            controlItems.add(item)
-            val params = LinearLayout.LayoutParams(controlItemW, dp(68))
-            params.setMargins(dp(2), 0, dp(2), 0)
-            controls.addView(item, params)
-            return caption to icon
-        }
-
-        addControl(R.drawable.ic_return_order, "返回点歌") { exitFullScreenPlayer() }
-        addControl(R.drawable.ott_ic_ctrl_orderlist, "已点") {
-            exitFullScreenPlayer()
-            showOrderListPage()
-        }
-        addControl(
-            vocalActionIcon(),
-            vocalActionText()
-        ) {
-            toggleOriginalVocal()
-        }.also { (text, icon) -> fullScreenVocalText = text; fullScreenVocalIcon = icon }
-        addControl(R.drawable.ott_ic_ctrl_switch_song, "切歌") { playNext() }
-        addControl(
-            if (playWhenPrepared) R.drawable.ott_ic_ctrl_pause else R.drawable.ott_ic_ctrl_play,
-            if (playWhenPrepared) "暂停" else "播放"
-        ) { togglePlay() }.also { (text, icon) -> fullScreenPauseText = text; fullScreenPauseIcon = icon }
-        addControl(R.drawable.ott_ic_ctrl_replay, "重唱") { replay() }
-        addControl(R.drawable.ott_ic_ctrl_volume, "调音") { showTuningDialog() }
-
-        controlItems.forEachIndexed { index, item ->
-            item.nextFocusLeftId = controlItems.getOrNull(index - 1)?.id ?: item.id
-            item.nextFocusRightId = controlItems.getOrNull(index + 1)?.id ?: item.id
-            item.nextFocusUpId = item.id
-            item.nextFocusDownId = item.id
-        }
-
-        val controlsParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(74), Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        )
-        controlsParams.topMargin = dp(48)
-        fullScreenContainer!!.addView(controls, controlsParams)
-        fullScreenControls = controls
-
-        val progressRow = LinearLayout(this)
-        progressRow.orientation = LinearLayout.HORIZONTAL
-        progressRow.gravity = Gravity.CENTER_VERTICAL
-        progressRow.setPadding(dp(18), dp(4), dp(18), dp(4))
-        progressRow.setBackgroundColor(Color.argb(155, 0, 0, 0))
-
-        fullScreenSeekBar = SeekBar(this).apply {
-            max = 1
-            isFocusable = true
-            setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        fullScreenTime?.text = formatPlaybackTime(progress) + " / " +
-                            formatPlaybackTime(seekBar?.max ?: 0)
-                    }
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                    fullScreenSeeking = true
-                }
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    val position = seekBar?.progress ?: 0
-                    runCatching {
-                        player?.seekTo(position)
-                        prepareExternalVocal(currentSong, position)
-                    }
-                    fullScreenSeeking = false
-                    updateLyricView()
-                    persistRuntimeState()
-                }
-            })
-        }
-        progressRow.addView(fullScreenSeekBar, LinearLayout.LayoutParams(0, dp(48), 1f))
-        fullScreenTime = label("00:00 / 00:00", 14, Color.WHITE).apply {
-            gravity = Gravity.CENTER
-        }
-        progressRow.addView(fullScreenTime, LinearLayout.LayoutParams(dp(132), dp(48)))
         fullScreenContainer!!.addView(
-            progressRow,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58), Gravity.BOTTOM
-            )
+            header,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
-        fullScreenProgressRow = progressRow
 
-        isFullScreen = true
-        fullScreenContainer!!.setVisibility(View.VISIBLE)
-        expandPlayerToFullScreen()
-        updateFullScreenQrOverlay()
-        setFullScreenChromeVisible(true)
-        updateFullScreenProgress()
-    }
-
-    private fun exitFullScreenPlayer() {
-        if (!isFullScreen || player == null || fullScreenContainer == null) return
-        fullScreenContainer!!.removeAllViews()
-        fullScreenContainer!!.setOnClickListener(null)
-        fullScreenContainer!!.setVisibility(View.GONE)
-        isFullScreen = false
-        playerReturnHost?.let {
-            activePlayerHost = it
-            applyPlayerBounds(it)
+        // 3. 轻量底部下载进度条（仅加载未缓存歌曲时显示，播起即隐）
+        val dlBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(200, 14, 10, 28))
+                setStroke(dp(1), Color.argb(60, 255, 255, 255))
+            }
+            visibility = View.GONE
+            val statusTv = TextView(this@MainActivity).apply {
+                text = "正在加载歌曲…"
+                textSize = 14f
+                setTextColor(Color.rgb(39, 204, 164))
+                gravity = Gravity.CENTER
+            }
+            stageDownloadStatus = statusTv
+            addView(statusTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            val bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = 0
+                progressDrawable = ContextCompat.getDrawable(context, R.drawable.bg_download_progress)
+            }
+            stageDownloadBar = bar
+            addView(bar, LinearLayout.LayoutParams(dp(if (compactUi) 240 else 320), dp(6)).apply { topMargin = dp(8) })
         }
-        playerReturnSurface = null
-        playerReturnHost = null
+        TvFocusStyler.suppressFill(dlBox)
+        fullScreenContainer!!.addView(
+            dlBox,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply { bottomMargin = dp(28) },
+        )
+        stageDownloadOverlay = dlBox
+
+        fullScreenControls = null
+        fullScreenProgressRow = null
         fullScreenPauseText = null
         fullScreenVocalText = null
         fullScreenPauseIcon = null
         fullScreenVocalIcon = null
-        fullScreenSongInfo = null
         fullScreenSeekBar = null
         fullScreenTime = null
-        fullScreenSeeking = false
-        fullScreenControls = null
-        fullScreenProgressRow = null
-        fullScreenQrOverlay = null
-        fullScreenNetworkBadge = null
         fullScreenChromeVisible = false
-        main.removeCallbacks(hideFullScreenChromeRunnable)
-        scheduleAutoFullscreen()
+
+        isFullScreen = true
+        fullScreenContainer!!.visibility = View.VISIBLE
+        expandPlayerToFullScreen()
+        updateFullScreenQrOverlay()
+        updateStageIdleVisibility()
     }
 
-    private fun setFullScreenChromeVisible(visible: Boolean) {
-        if (!isFullScreen && !visible) return
-        fullScreenChromeVisible = visible
-        fullScreenControls?.visibility = if (visible) View.VISIBLE else View.GONE
-        fullScreenProgressRow?.visibility = if (visible) View.VISIBLE else View.GONE
-        // 右上角二维码跟随控制层一起出现/隐藏（不再按"手机是否在点歌"自动隐藏）。
-        fullScreenQrOverlay?.visibility = if (visible) View.VISIBLE else View.GONE
-        main.removeCallbacks(hideFullScreenChromeRunnable)
-        if (visible && isFullScreen) {
-            val controls = fullScreenControls
-            if (controls != null && !controls.hasFocus()) {
-                controls.getChildAt(0)?.requestFocus()
-            }
-            main.postDelayed(hideFullScreenChromeRunnable, 5000L)
-        }
+    private fun updateStageIdleVisibility() {
+        val idle = stageIdleOverlay ?: return
+        val hasSongPlaying = currentSong != null
+        idle.visibility = if (hasSongPlaying) View.GONE else View.VISIBLE
+        player?.visibility = if (hasSongPlaying) View.VISIBLE else View.INVISIBLE
+        fullScreenSongInfo?.visibility = if (hasSongPlaying) View.VISIBLE else View.GONE
+        stageIdleUrlText?.text = remoteUrl().ifBlank { "请确保设备与手机在同一 Wi-Fi" }
+    }
+
+    /** 停止播放并进入干净的「当前暂无已点歌曲」待机画面（不随机、不循环）。 */
+    private fun enterIdleStage() {
+        if (player != null) runCatching { player!!.stopPlayback() }
+        currentMediaPlayer = null
+        randomLocalRequestSerial++
+        playbackPreparing = false
+        playWhenPrepared = false
+        releaseVocalPlayer()
+        currentSong = null
+        clearLyrics()
+        hidePlaybackNoticeNow()
+        updateBottomBar(null, false)
+        status?.text = "当前暂无已点歌曲，请扫码点歌"
+        persistRuntimeState()
+    }
+
+    private fun exitFullScreenPlayer() {
+        // 家用极简全屏舞台版：APP 端始终保持全屏 MV 界面，不退回冗余点歌菜单。
+    }
+
+    private fun setFullScreenChromeVisible(@Suppress("UNUSED_PARAMETER") visible: Boolean) {
+        // 家用极简全屏舞台版：无冗余控制条，右上角扫码二维码永久常驻可见。
+        fullScreenChromeVisible = false
+        fullScreenQrOverlay?.visibility = View.VISIBLE
     }
 
     private fun updateFullScreenProgress() {
@@ -3532,74 +3516,60 @@ class MainActivity : AppCompatActivity() {
         val root = findViewById<FrameLayout?>(R.id.layout_root) ?: return
         mobileQrOverlay?.let { root.removeView(it) }
         mobileQrOverlay = null
-        if (prefs()?.getBoolean(KEY_SHOW_MOBILE_QR, false) != true) return
-        val url = remoteUrl()
-        if (url.isBlank()) return
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(6), dp(6), dp(4))
-            setBackgroundColor(Color.argb(205, 255, 255, 255))
-            addView(ImageView(this@MainActivity).apply {
-                setImageBitmap(qrBitmap(url, dp(112)))
-                contentDescription = "手机点歌二维码"
-            }, LinearLayout.LayoutParams(dp(116), dp(116)))
-            addView(TextView(this@MainActivity).apply {
-                text = "手机点歌"
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setTextColor(Color.rgb(59, 18, 92))
-            }, LinearLayout.LayoutParams(-1, dp(24)))
-            setOnClickListener { showMobileRemoteDialog() }
-        }
-        val params = FrameLayout.LayoutParams(dp(128), dp(152), Gravity.END or Gravity.BOTTOM).apply {
-            rightMargin = dp(20)
-            bottomMargin = dp(76)
-        }
-        root.addView(box, params)
-        // 二维码浮层是展示型表面: 被焦点填充盖住会直接遮掉二维码。
-        TvFocusStyler.suppressFill(box)
-        mobileQrOverlay = box
+        // 家用极简全屏舞台版已将点歌二维码常驻右上角（fullScreenQrOverlay），不再显示重复浮层。
     }
 
-    /** 全屏播放时固定显示在右上角的小型手机点歌二维码。 */
+    /** 全屏播放时永久常驻右上角的手机点歌二维码（点击可弹出放大二维码）。 */
     private fun updateFullScreenQrOverlay() {
         val container = fullScreenContainer ?: return
         fullScreenQrOverlay?.let { container.removeView(it) }
         fullScreenQrOverlay = null
         if (!isFullScreen) return
         val url = remoteUrl()
-        if (url.isBlank()) return
-        val qrSize = dp(if (compactUi) 68 else 84)
-        val totalWidth = dp(if (compactUi) 78 else 96)
+        stageIdleUrlText?.text = url.ifBlank { "请确保设备与手机在同一 Wi-Fi" }
+        val qrSize = dp(if (compactUi) 104 else 128)
+        val totalWidth = dp(if (compactUi) 112 else 136)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(4), dp(4), dp(4), dp(3))
-            setBackgroundColor(Color.argb(218, 255, 255, 255))
-            UiCompat.setElevation(this, dp(12).toFloat())
-            addView(ImageView(this@MainActivity).apply {
-                setImageBitmap(qrBitmap(url, qrSize))
-                contentDescription = "扫码手机点歌"
-            }, LinearLayout.LayoutParams(qrSize, qrSize))
-            addView(TextView(this@MainActivity).apply {
-                text = "扫码点歌"
-                textSize = if (compactUi) 9f else 10f
-                gravity = Gravity.CENTER
-                setTextColor(Color.rgb(59, 18, 92))
-                includeFontPadding = false
-            }, LinearLayout.LayoutParams(-1, dp(if (compactUi) 16 else 18)))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.argb(242, 255, 255, 255))
+                setStroke(dp(1), Color.argb(70, 0, 0, 0))
+            }
+            UiCompat.setElevation(this, dp(14).toFloat())
+            if (url.isNotBlank()) {
+                addView(ImageView(this@MainActivity).apply {
+                    setImageBitmap(qrBitmap(url, qrSize, margin = 1))
+                    contentDescription = "扫码手机点歌"
+                }, LinearLayout.LayoutParams(qrSize, qrSize))
+                addView(TextView(this@MainActivity).apply {
+                    text = "扫码点歌"
+                    textSize = if (compactUi) 11f else 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.rgb(42, 16, 72))
+                    includeFontPadding = false
+                }, LinearLayout.LayoutParams(-1, dp(if (compactUi) 16 else 18)).apply { topMargin = dp(1) })
+            } else {
+                addView(TextView(this@MainActivity).apply {
+                    text = "等待连接\n局域网"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.rgb(90, 60, 120))
+                    setPadding(dp(4), dp(22), dp(4), dp(22))
+                }, LinearLayout.LayoutParams(qrSize, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
             setOnClickListener { showMobileRemoteDialog() }
         }
         val params = FrameLayout.LayoutParams(totalWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.TOP).apply {
-            topMargin = dp(8)
-            rightMargin = dp(10)
+            topMargin = dp(10)
+            rightMargin = dp(12)
         }
         container.addView(box, params)
         box.bringToFront()
-        // 跟随控制层显隐：控制层收起时二维码也不显示(新建时按当前状态初始化)。
-        box.visibility = if (fullScreenChromeVisible) View.VISIBLE else View.GONE
-        // 同手机点歌二维码: 展示型表面不做焦点填充。
+        // 永久常驻显示，不随控制条隐藏。
+        box.visibility = View.VISIBLE
         TvFocusStyler.suppressFill(box)
         fullScreenQrOverlay = box
     }
@@ -4074,11 +4044,12 @@ class MainActivity : AppCompatActivity() {
                 method == "GET" && path == "/api/v1/hot" -> remoteOk(remoteHotJson(query))
                 method == "GET" && path == "/api/v1/queue" -> remoteOk(remoteQueueJson())
                 method == "POST" && path == "/api/v1/queue" -> remoteOrder(JSONObject(body))
+                method == "POST" && path == "/api/v1/queue/shuffle" -> remoteQueueShuffle()
                 method == "POST" && path == "/api/v1/player/actions" -> remotePlayerAction(JSONObject(body))
                 method == "PATCH" && path == "/api/v1/player/audio" -> remoteAudio(JSONObject(body))
                 method == "PATCH" && path == "/api/v1/player/equalizer" -> remoteEqualizer(JSONObject(body))
                 path.startsWith("/api/v1/queue/") && method in arrayOf("PATCH", "DELETE") -> {
-                    remoteQueueMutation(method, URLDecoder.decode(path.substringAfterLast('/'), "UTF-8"))
+                    remoteQueueMutation(method, URLDecoder.decode(path.substringAfterLast('/'), "UTF-8"), body)
                 }
                 else -> remoteError(404, "NOT_FOUND", "接口不存在")
             }
@@ -4094,6 +4065,7 @@ class MainActivity : AppCompatActivity() {
             put("current", now?.let { songJson(it) } ?: JSONObject.NULL)
             put("next", next?.let { songJson(it) } ?: JSONObject.NULL)
             put("queueSize", orderQueue?.size ?: 0)
+            put("stateVersion", remoteStateVersion)
             put("playing", player?.isPlaying == true)
             put("vocalMode", if (originalVocal) "original" else "accompany")
             put("musicVolume", musicVolume)
@@ -4251,17 +4223,95 @@ class MainActivity : AppCompatActivity() {
         return remoteOk(JSONObject().put("message", "点歌成功"), 201)
     }
 
-    private fun remoteQueueMutation(method: String, id: String): LocalRemoteServer.ApiResponse {
-        val song = orderQueue?.firstOrNull { stableId(it) == id }
-            ?: return remoteError(404, "QUEUE_ITEM_NOT_FOUND", "已点歌曲不存在")
-        if (stableId(currentSong ?: song) == id && currentSong != null) {
-            return remoteError(409, "CURRENT_SONG", "正在播放的歌曲不能修改")
+    private fun remoteQueueMutation(method: String, id: String, body: String): LocalRemoteServer.ApiResponse {
+        val action = if (method == "DELETE") {
+            "delete"
+        } else {
+            runCatching { JSONObject(body.ifBlank { "{}" }).optString("action", "top") }
+                .getOrDefault("top")
+                .lowercase(Locale.ROOT)
+                .ifBlank { "top" }
         }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result: LocalRemoteServer.ApiResponse? = null
         main.post {
-            if (method == "PATCH") moveQueuedSongToNext(song) else deleteQueuedSong(song)
-            remoteStateVersion++
+            try {
+                val queue = orderQueue
+                val song = queue?.firstOrNull { stableId(it) == id }
+                val playingId = currentSong?.let(::stableId)
+                result = when {
+                    song == null -> remoteError(404, "QUEUE_ITEM_NOT_FOUND", "已点歌曲不存在")
+                    playingId != null && playingId == id -> remoteError(409, "CURRENT_SONG", "正在播放的歌曲不能修改")
+                    action == "delete" -> {
+                        deleteQueuedSong(song)
+                        remoteStateVersion++
+                        remoteOk(remoteQueueJson().put("message", "已删除"))
+                    }
+                    action == "up" -> {
+                        val moved = QueueOrderHelper.moveUp(queue, id, playingId)
+                        if (moved) {
+                            persistRuntimeState()
+                            syncPlayerInfo()
+                            renderSongList()
+                            remoteStateVersion++
+                        }
+                        remoteOk(remoteQueueJson().put("message", if (moved) "已上移" else "已在待播最前"))
+                    }
+                    action == "down" -> {
+                        val moved = QueueOrderHelper.moveDown(queue, id, playingId)
+                        if (moved) {
+                            persistRuntimeState()
+                            syncPlayerInfo()
+                            renderSongList()
+                            remoteStateVersion++
+                        }
+                        remoteOk(remoteQueueJson().put("message", if (moved) "已下移" else "已在队尾"))
+                    }
+                    action == "top" -> {
+                        val moved = QueueOrderHelper.moveToTop(queue, id, playingId)
+                        if (moved) {
+                            persistRuntimeState()
+                            syncPlayerInfo()
+                            renderSongList()
+                            remoteStateVersion++
+                        }
+                        remoteOk(remoteQueueJson().put("message", if (moved) "已置顶为下一首" else "已在待播最前"))
+                    }
+                    else -> remoteError(400, "BAD_ACTION", "不支持的操作：$action")
+                }
+            } finally {
+                latch.countDown()
+            }
         }
-        return remoteOk(JSONObject().put("message", if (method == "PATCH") "已置顶" else "已删除"))
+        runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+        return result ?: remoteError(504, "TIMEOUT", "操作超时，请重试")
+    }
+
+    private fun remoteQueueShuffle(): LocalRemoteServer.ApiResponse {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result: LocalRemoteServer.ApiResponse? = null
+        main.post {
+            try {
+                val queue = orderQueue
+                val playingId = currentSong?.let(::stableId)
+                val shuffled = queue != null && QueueOrderHelper.shuffleWaiting(queue, playingId)
+                if (shuffled) {
+                    persistRuntimeState()
+                    syncPlayerInfo()
+                    renderSongList()
+                    remoteStateVersion++
+                }
+                result = remoteOk(
+                    remoteQueueJson()
+                        .put("shuffled", shuffled)
+                        .put("message", if (shuffled) "已随机打乱待播顺序" else "待播歌曲不足 2 首"),
+                )
+            } finally {
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+        return result ?: remoteError(504, "TIMEOUT", "打乱失败，请重试")
     }
 
     private fun remotePlayerAction(json: JSONObject): LocalRemoteServer.ApiResponse {
@@ -4336,9 +4386,10 @@ class MainActivity : AppCompatActivity() {
         return item
     }
 
-    private fun qrBitmap(text: String, size: Int): Bitmap {
+    private fun qrBitmap(text: String, size: Int, margin: Int = 1): Bitmap {
         try {
-            val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+            val hints = mapOf(com.google.zxing.EncodeHintType.MARGIN to margin)
+            val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
             val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
             for (y in 0 until size) {
                 for (x in 0 until size) {
@@ -5381,8 +5432,8 @@ class MainActivity : AppCompatActivity() {
                 "playLocalFile song=${stableId(song)} generation=$playbackGeneration " +
                     "startPositionMs=$startPositionMs path=${f.absolutePath} size=${f.length()}",
             )
-            // 自动清理以文件时间作为最近使用时间；每次实际播放都刷新，避免常唱歌曲被误删。
-            runCatching { f.setLastModified(System.currentTimeMillis()) }
+            // 刷新 LRU 最近使用时间，确保常唱歌曲优先保留在 1GB 缓存内。
+            SongCacheLruManager.defaultInstance().touch(f)
             player!!.stopPlayback()
             setupPlayerListeners(song, startPositionMs, playbackGeneration)
             player!!.setVideoURI(Uri.fromFile(f))
@@ -5523,6 +5574,10 @@ class MainActivity : AppCompatActivity() {
         if (textDownloadStatus != null) textDownloadStatus!!.setText("下载中: " + song.title)
         if (textDownloadSpeed != null) textDownloadSpeed!!.setText("")
         if (downloadProgressBar != null) downloadProgressBar!!.setProgress(0)
+        stageDownloadOverlay?.visibility = View.VISIBLE
+        stageDownloadStatus?.text = "正在加载：${song.title}"
+        stageDownloadBar?.progress = 0
+        updateStageIdleVisibility()
     }
 
     private fun updateDownloadProgress(song: Song?, progress: Int) {
@@ -5530,10 +5585,16 @@ class MainActivity : AppCompatActivity() {
         if (textDownloadStatus != null) textDownloadStatus!!.setText("下载: " + (if (song != null) song.title else "") + " " + progress + "%")
         if (textDownloadSpeed != null) textDownloadSpeed!!.setText(progress.toString() + "%")
         if (downloadProgressBar != null) downloadProgressBar!!.setProgress(progress)
+        stageDownloadOverlay?.visibility = View.VISIBLE
+        stageDownloadStatus?.text = "正在加载：${song?.title.orEmpty()} $progress%"
+        stageDownloadBar?.progress = progress
+        updateStageIdleVisibility()
     }
 
     private fun hideDownloadProgress() {
         if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.GONE)
+        stageDownloadOverlay?.visibility = View.GONE
+        updateStageIdleVisibility()
     }
 
     private fun setupPlayerListeners(song: Song?, startPositionMs: Int = 0, generation: Long = playbackGeneration) {
@@ -5622,6 +5683,7 @@ class MainActivity : AppCompatActivity() {
         playerController?.setVocalMode(originalVocal)
         syncPlayerInfo()
         updateOrderBadge()
+        updateStageIdleVisibility()
     }
 
     /**
@@ -5674,9 +5736,10 @@ class MainActivity : AppCompatActivity() {
             if (extraCallback != null) extraCallback.onDownloadStart(song)
             return
         }
-        if (!storageChecked && autoDeleteSongs && isBelowReservedStorage()) {
+        if (!storageChecked && isSongCacheOverLimit()) {
+            val protectedSnapshot = currentProtectedSongFilenames()
             io.execute {
-                purgeColdDownloadedFiles()
+                purgeColdDownloadedFiles(protectedSnapshot)
                 main.post { downloadSong(song, extraCallback, storageChecked = true) }
             }
             return
@@ -5697,7 +5760,9 @@ class MainActivity : AppCompatActivity() {
                     task.progress = 0
                     refreshSongAdapter()
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, 0)
+                    if (currentSong?.equals(song) == true && playbackPreparing || currentSong == null) {
+                        updateDownloadProgress(song, 0)
+                    }
                 })
             }
 
@@ -5714,7 +5779,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, progress)
+                    if (currentSong?.equals(song) == true && playbackPreparing || currentSong == null) {
+                        updateDownloadProgress(song, progress)
+                    }
                 })
             }
 
@@ -5724,6 +5791,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onDownloadComplete(song: Song, localPath: String) {
+                SongCacheLruManager.defaultInstance().touch(File(localPath))
                 if (extraCallback != null) extraCallback.onDownloadComplete(song, localPath)
                 if (::stateDatabase.isInitialized) runCatching {
                     stateDatabase.removeDownload(song)
@@ -5742,7 +5810,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     if (shouldAddToQueue) addReadySongToQueue(song)
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true && playbackPreparing) hideDownloadProgress()
+                    if ((currentSong?.equals(song) == true && playbackPreparing) || downloads.isEmpty()) hideDownloadProgress()
                     if (!shouldAddToQueue && currentSong?.equals(song) == true && playbackPreparing) {
                         switchToLocalPlayback(song)
                     }
@@ -5766,7 +5834,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     refreshSongAdapter()
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true) hideDownloadProgress()
+                    if (currentSong?.equals(song) == true || downloads.isEmpty()) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
                 })
             }
@@ -5823,53 +5891,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun advancePlayback(fromCompletion: Boolean) {
-        // 单曲循环只影响自然播完；用户主动切歌始终进入下一首。
-        if (fromCompletion && loopOne && player != null && currentSong != null) {
-            playWhenPrepared = true
-            player!!.seekTo(0)
-            prepareExternalVocal(currentSong, 0)
-            player!!.start()
-            startVocalIfReady()
-            return
-        }
-        // 队列为空(最后一首已播完/随机续播中未点歌)
+        // 严格按点歌顺序播放：不单曲循环，队列播完或空队列时立即停播并展示「当前暂无已点歌曲」待机图。
         if (orderQueue!!.isEmpty()) {
-            if (fromCompletion && autoNext) {
-                // 公放清单里的这首播完了：计数 +1，然后取清单里的下一首（同一轮不重复）。
-                currentSong?.takeIf { RandomPlayQueue.isCurrentTrack(it) }?.let { finished ->
-                    val count = RandomPlayQueue.markFinished(finished)
-                    MiliLog.info(
-                        "RANDOM-DONE title=${finished.title} count=$count " +
-                            "cycle=${RandomPlayQueue.cycle} remaining=${RandomPlayQueue.remaining}",
-                    )
-                }
-                playRandomLocalSong()
-                return
-            }
-            // 公放(随机)歌曲播放中按「切歌」：不该停下来，接着播公放清单里的下一首。
-            // 注意这里不调用 markFinished —— 用户是跳过而不是播完，不该 +1；
-            // 但它已在 markStarted 时计入本轮已播，所以本轮不会再重复。
-            if (!fromCompletion && currentSong?.let { RandomPlayQueue.isCurrentTrack(it) } == true) {
-                playRandomLocalSong(skipped = true)
-                return
-            }
-            // 其它情况(没有公放曲目在播 / 用户主动停止):取消挂起的随机续播,进入空闲态。
-            // 一并停掉播放器并清空播放器状态：只要出现"音频在跑但 currentSong 已空"，
-            // 那首歌播完时 onCompletion 就会因 currentSong 不匹配而直接 return，
-            // 之后按切歌/播放都没有反应（僵尸态）。
-            if (player != null) runCatching { player!!.stopPlayback() }
-            currentMediaPlayer = null
-            randomLocalRequestSerial++
-            playbackPreparing = false
-            playWhenPrepared = false
-            releaseVocalPlayer()
-            currentSong = null
-            clearLyrics()
-            updateBottomBar(null, false)
-            if (status != null) status!!.setText("播放完成，请点歌")
+            enterIdleStage()
             return
         }
-        // 移除当前歌曲进已唱列表。按稳定 ID 匹配,避免对象实例不同导致移不掉而重复播放同一首。
+        // 移除当前歌曲进已唱列表（按稳定 ID 匹配，避免重复播放同一首）。
         val current = currentSong
         if (current != null) {
             sangHistory.add(0, current)
@@ -5878,33 +5905,10 @@ class MainActivity : AppCompatActivity() {
         }
         saveState()
         renderQueue()
-        if ((!fromCompletion || autoNext) && !orderQueue.isEmpty()) {
-            play(orderQueue!![0])
-        } else if (fromCompletion && autoNext && orderQueue.isEmpty()) {
-            // 点歌清单播放完毕 → 自动续播本地已下载歌曲
-            playRandomLocalSong()
-        } else if (!fromCompletion) {
-            // 点歌清单**最后一首**还在播时按「切歌」→ 直接进入公放（随机本地歌曲）。
-            // ⚠️ 旧逻辑在这里只把 currentSong 置空、**没有停播放器**：那首歌会继续播完，
-            // 而 onCompletion 的第一行是 `currentSong?.equals(song) != true → return`，
-            // 于是再也不会推进 —— 形成"音频已结束 / currentSong 为空 / playWhenPrepared=false"
-            // 的僵尸态，之后按「切歌」「播放」都毫无反应（用户报的卡死）。
-            // 公放清单与点歌清单互不影响：随机歌曲不入 orderQueue，点歌时又会立即取消随机请求。
-            MiliLog.info("点歌清单已空，切歌转入公放（随机本地歌曲）")
-            playRandomLocalSong(skipped = true)
+        if (orderQueue.isNotEmpty()) {
+            play(orderQueue[0])
         } else {
-            // 手动切歌模式（autoNext=false）下自然播完：保持原逻辑，停在空闲态等待点歌。
-            // 这里把播放器一并停掉并清空状态，避免出现上面那种"音频在跑、状态已清"的僵尸态。
-            if (player != null) runCatching { player!!.stopPlayback() }
-            randomLocalRequestSerial++
-            playbackPreparing = false
-            playWhenPrepared = false
-            currentMediaPlayer = null
-            releaseVocalPlayer()
-            currentSong = null
-            clearLyrics()
-            updateBottomBar(null, false)
-            if (status != null) status!!.setText("播放完成" + (if (orderQueue.isEmpty()) "" else "，点击播放继续"))
+            enterIdleStage()
         }
     }
 
@@ -7319,7 +7323,7 @@ class MainActivity : AppCompatActivity() {
         subPageVideoPlaceholder?.visibility = View.GONE
         val persistentVideo = KtvVideoView(this).apply {
             setOnClickListener {
-                if (isFullScreen) exitFullScreenPlayer() else showFullScreenPlayer()
+                // 家用极简全屏舞台版：点击 MV 画面保持全屏，不退出到冗余点歌菜单。
             }
         }
         // 视频层本身也是表面型 View, 只做点击进入/退出全屏, 不要焦点填充。
@@ -7625,6 +7629,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyPlayerBounds(host: View) {
+        if (isFullScreen) return
         val root = playerLayerRoot ?: return
         val video = player ?: return
         if (host.width <= 0 || host.height <= 0 || host.visibility != View.VISIBLE) return
@@ -7674,6 +7679,7 @@ class MainActivity : AppCompatActivity() {
         params.leftMargin = 0
         params.topMargin = 0
         video.layoutParams = params
+        video.visibility = if (currentSong != null) View.VISIBLE else View.INVISIBLE
         playerFocusBorder?.visibility = View.GONE
         video.bringToFront()
         songIntroNotice?.bringToFront()
@@ -7681,6 +7687,9 @@ class MainActivity : AppCompatActivity() {
         playbackModeNotice?.bringToFront()
         updatePlaybackNoticeBounds()
         fullScreenContainer?.bringToFront()
+        if (databaseLoadingOverlay?.visibility == View.VISIBLE) {
+            databaseLoadingOverlay?.bringToFront()
+        }
     }
 
     private fun updatePlaybackNoticeBounds() {
@@ -9137,12 +9146,6 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(R.drawable.ott_ic_data_setting, "数据设置", "数据库、歌曲下载、歌曲文件相关设置") { showSettingsSection(1) },
             SettingsEntry(R.drawable.ott_ic_play, "播放设置", "播放器、视频窗口相关设置") { showSettingsSection(2) },
             SettingsEntry(R.drawable.ott_ic_sound, "声音设置") { showSoundSettingsDialog() },
-            SettingsEntry(
-                R.drawable.ott_ic_data_upgrade,
-                "应用更新",
-                "当前版本 ${BuildConfig.VERSION_NAME}，更新来源：Gitea Release",
-                "检查更新",
-            ) { checkAppUpdate(true) },
             SettingsEntry(R.drawable.ott_ic_about_us, "关于", actionText = "查看") { showAboutDialog() },
         )
         activeSettingsEntries = entries
@@ -9412,48 +9415,67 @@ class MainActivity : AppCompatActivity() {
         runCatching { stateDatabase.clearDownloads() }
     }
 
+    private fun isSongCacheOverLimit(): Boolean =
+        SongCacheLruManager.defaultInstance().totalCachedBytes(downloadedSongDirectory()) >
+            SongCacheLruManager.MAX_CACHE_BYTES
+
     private fun isBelowReservedStorage(): Boolean {
         val required = (reserveStorageGb * 1024.0 * 1024.0 * 1024.0).toLong()
         return downloadedSongDirectory().usableSpace < required
     }
 
+    private fun currentProtectedSongFilenames(): Set<String> = buildSet {
+        runCatching { currentSong?.filename?.let(::add) }
+        runCatching { orderQueue?.toList()?.mapNotNullTo(this) { it.filename } }
+        runCatching { downloads.toList().mapNotNullTo(this) { it.song.filename } }
+    }
+
     private fun enforceStorageReserve(showResult: Boolean = false) {
-        if (!autoDeleteSongs || !isBelowReservedStorage()) return
+        val protectedSnapshot = currentProtectedSongFilenames()
         io.execute {
-            val deleted = purgeColdDownloadedFiles()
-            val enough = !isBelowReservedStorage()
+            val deleted = purgeColdDownloadedFiles(protectedSnapshot)
             if (showResult) main.post {
+                val withinCap = !isSongCacheOverLimit()
                 toast(
-                    if (enough) "已清理 $deleted 首歌曲，预留空间已恢复"
-                    else "已清理 $deleted 首歌曲，受保护歌曲不会被删除，空间仍不足",
+                    if (withinCap) "已按 LRU 清理 $deleted 首缓存歌曲（上限 1GB）"
+                    else "已清理 $deleted 首歌曲，当前播放/队列歌曲受保护暂不删除",
                 )
-                if (browseMode == "settings_section") showSettingsSection(1, false)
             }
         }
     }
 
-    private fun purgeColdDownloadedFiles(): Int {
-        val required = (reserveStorageGb * 1024.0 * 1024.0 * 1024.0).toLong()
-        val protectedNames = buildSet {
-            currentSong?.filename?.let(::add)
-            orderQueue.orEmpty().mapNotNullTo(this) { it.filename }
-        }
-        var deletedCount = 0
-        downloadedSongDirectory().listFiles().orEmpty()
-            .filter { it.isFile && it.name !in protectedNames && !it.name.endsWith(".download") }
-            .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
-            .forEach { file ->
-                if (downloadedSongDirectory().usableSpace >= required) return deletedCount
+    private fun purgeColdDownloadedFiles(protectedOverride: Set<String>? = null): Int {
+        val protectedNames = protectedOverride ?: currentProtectedSongFilenames()
+        val report = SongCacheLruManager.defaultInstance().evictIfNeeded(
+            cacheDir = downloadedSongDirectory(),
+            maxBytes = SongCacheLruManager.MAX_CACHE_BYTES,
+            protectedNames = protectedNames,
+            onBeforeDelete = { file ->
                 cleanupSidecars(file)
-                if (file.delete()) {
-                    deletedCount++
-                    library.allSongs().filter { it.filename == file.name }.forEach { song ->
-                        song.path = null
-                        runCatching { stateDatabase.removeDownload(song) }
-                    }
+                SongFileValidator.forget(file)
+            },
+            onDeleted = { file ->
+                library.allSongs().filter { it.filename == file.name }.forEach { song ->
+                    song.path = null
+                    randomCandidates.remove(stableId(song))
+                    runCatching { stateDatabase.removeDownload(song) }
                 }
-            }
-        return deletedCount
+            },
+        )
+        if (report.deletedFiles.isNotEmpty()) {
+            val freedMb = report.freedBytes / (1024.0 * 1024.0)
+            val remMb = report.remainingBytes / (1024.0 * 1024.0)
+            MiliLog.info(
+                String.format(
+                    Locale.ROOT,
+                    "LRU-EVICT deleted=%d freed=%.1fMB remaining=%.1fMB/1024MB",
+                    report.deletedFiles.size,
+                    freedMb,
+                    remMb,
+                ),
+            )
+        }
+        return report.deletedFiles.size
     }
 
     private fun confirmResetDatabase() {
@@ -9892,8 +9914,9 @@ class MainActivity : AppCompatActivity() {
             .setTitle("关于麦动")
             .setMessage(
                 "框架来源：杨家三郎/麦动KTV\n" +
-                    "由 DSH 重构数据库源\n" +
-                    "此软件免费开源，请勿付费获取\n" +
+                    "项目地址：github.com/ktv668899/maidong-ktv\n" +
+                    "家用自编译纯净版（已关闭远程日志/热更新/自动更新/开机自启）\n" +
+                    "此软件免费开源，禁止商用\n" +
                     "版本：" + BuildConfig.VERSION_NAME
             )
             .setPositiveButton("确定", null).create().showForTv(DialogInterface.BUTTON_POSITIVE)
@@ -10833,14 +10856,14 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         if (code == KeyEvent.KEYCODE_BACK) {
-            if (isFullScreen) {
-                exitFullScreenPlayer()
-                return true
+            val now = System.currentTimeMillis()
+            if (now - lastBackPressedAtMs <= 2000L) {
+                finish()
+            } else {
+                lastBackPressedAtMs = now
+                toast("再按一次返回退出")
             }
-            if (currentTabIndex != -1 || "首页" != currentPage) {
-                navigateBack()
-                return true
-            }
+            return true
         }
         val homeDirection = homeLayout?.visibility == View.VISIBLE && currentPage == "首页" &&
             (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||

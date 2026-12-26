@@ -90,9 +90,9 @@ object SongApiClient {
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        // 桥可用但 JS 没取到地址（或超时）时，同样再给原生解析器一次机会，
-        // 避免 JS 侧偶发失败直接把第一首歌判死。
-        val url = result.get() ?: resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        // 校验 JS 返回地址是否可信（拦截广告/演示替换片）；不通过或超时则回退原生解析器与 DB。
+        val jsUrl = result.get()?.takeIf { AdVideoFilter.isTrustedSongUrl(it, musicno) }
+        val url = jsUrl ?: resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
         if (url != null) {
             // 成功取到歌曲 URL → 歌曲源窗口已恢复/未到期, 复位到期提示状态。
             Eac19WindowGuard.noteUrlOk()
@@ -109,13 +109,14 @@ object SongApiClient {
             .onFailure { Log.w(TAG, "native resolver failed", it) }
             .getOrNull()
 
-    /** DB cloud_url fallback —— 广告过滤已移除, 直接返回库内地址。 */
-    private fun fetchFromDb(musicno: String): String? {        try {
+    /** DB cloud_url fallback —— 仅放行通过广告/文件名校验的可信地址。 */
+    private fun fetchFromDb(musicno: String): String? {
+        try {
             val db = MuseDatabase()
             if (db.open()) {
                 val url = db.getCloudUrl(musicno)
                 db.close()
-                if (url != null) {
+                if (url != null && AdVideoFilter.isTrustedSongUrl(url, musicno)) {
                     return url
                 }
             }

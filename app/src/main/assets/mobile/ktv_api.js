@@ -25,9 +25,10 @@
     SDK_KEY: '19042303a8374f67ae3fe1e25c97936f',
     VN:      '4.100.5.11121504',
     VER:     '4',
-    // 歌曲源(唯一; 运行时按可用性自动排序, 解析失败的源沉底)。
+    // 实测可用的双真源（已剔除失效源及广告替换源；运行时按可用性自动排序）。
     HOSTS:   [
       'http://zk.ktv1.top:6677',
+      'http://desktok.top',
     ],
     MWS:     'https://mws.cherryonline.cn',
     RSA_PUBKEY: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAucL0oFErd7REM6TSNa3EZdN1YaOs4J1eCybLPyoQ9ru3q1HU67agC9FzhrCG/RvAQUya5iPmQ8Caed05vqcCVcyJChmkSOGQ7DVShe2rGuTMNlpoRV6UzfcraaVS++7m2K/+kSZJ8OAhhhVuqPruMjsFYpdtstAwvyZT28b+eENwzpp9UHqsooZc7FZ0H8kTbs6XMkw4nIWo+4HoPAhNLEY+xdHvwY6drF/3WDTvsaoMrs73TVQCEEHzZNIz2H/is9VLMnIyOfnfcJi9br78Fj2xHzxu3sAySBOTVLmUMxqYh/g1ox5OXGcW93HJkQLkBi42tFAEkWYlYyl93+jbbQIDAQAB'
@@ -130,7 +131,28 @@
     return JSON.parse(body.slice(start));
   }
 
-  // 任务3: 点歌结果上报(成功/失败 + 实际命中的源) → Android 侧写入远程日志。
+  // 拦截已知广告/演示替换片，以及 .ts 文件名与点歌编号不匹配的流。
+  function isTrustedSongUrl(url, musicno) {
+    if (!url || !/^https?:\/\//i.test(url)) return false;
+    var lower = String(url).toLowerCase();
+    if (lower.indexOf('wb66') >= 0 || lower.indexOf('ac16.vip') >= 0 ||
+        lower.indexOf('r2.dev') >= 0 || lower.indexOf('/ad/') >= 0 ||
+        lower.indexOf('/ad_files/') >= 0 || lower.indexOf('my_ad_video') >= 0 ||
+        lower.indexOf('demo') >= 0) {
+      return false;
+    }
+    var pathOnly = lower.split('?')[0].split('#')[0];
+    var slash = pathOnly.lastIndexOf('/');
+    var fileName = slash >= 0 ? pathOnly.slice(slash + 1) : pathOnly;
+    if (fileName.length > 3 && fileName.slice(-3) === '.ts') {
+      var stem = fileName.slice(0, -3);
+      var expected = String(musicno || '').toLowerCase();
+      if (!stem || (expected && stem !== expected)) return false;
+    }
+    return true;
+  }
+
+  // 任务3: 点歌结果上报(成功/失败 + 实际命中的源) → Android 侧写入本地日志。
   function reportSongResult(ok, host, musicno, detail) {
     try {
       if (global.android && typeof global.android.reportSongResult === 'function') {
@@ -366,13 +388,17 @@
         }).then(function(data) {
           if (data && data.code === 200) {
             var songUrl = data.data || '';
-            if (songUrl && /^https?:\/\//i.test(songUrl)) {
+            if (isTrustedSongUrl(songUrl, musicno)) {
               self._log('URL OK: ' + musicno + ' ls=' + ls + ' via ' + host);
               self.promoteSource(host);
               state.hostOk = true;
-              // 任务3: 点歌成功上报命中的源(Android 侧写入远程日志)。
+              // 任务3: 点歌成功上报命中的源。
               reportSongResult(true, host, musicno, 'ok');
               return songUrl;
+            }
+            if (songUrl) {
+              state.hostDetail = 'blocked-ad-or-mismatch-url';
+              self._log('Blocked untrusted song URL from ' + host + ': ' + songUrl);
             }
           }
           return attemptLs(host, token, lsi + 1, state);

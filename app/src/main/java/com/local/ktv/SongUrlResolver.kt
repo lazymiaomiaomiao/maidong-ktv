@@ -40,13 +40,8 @@ object SongUrlResolver {
     private const val TIMEOUT_MS = 8_000
 
     private val DEFAULT_HOSTS = listOf(
-        "http://w.w345.my",
+        "http://zk.ktv1.top:6677",
         "http://desktok.top",
-        "http://mm.kk456.top",
-        "http://w.w345.my:66",
-        "http://z.w345.my",
-        "http://b.sktv.top",
-        "http://w345.my",
     )
 
     /** 运行时源优先级（与 JS 一样：解析失败的源沉到队尾）。 */
@@ -122,7 +117,7 @@ object SongUrlResolver {
                     MiliLog.warn("NATIVE-SONG do.php 异常 源=$host ${it.javaClass.simpleName}: ${it.message}")
                     null
                 }
-            if (!url.isNullOrEmpty()) {
+            if (!url.isNullOrEmpty() && AdVideoFilter.isTrustedSongUrl(url, musicno)) {
                 promote(host)
                 lastHost = host
                 val elapsed = System.currentTimeMillis() - startedAt
@@ -132,6 +127,9 @@ object SongUrlResolver {
                         "第${index + 1}个源 用时=${elapsed}ms",
                 )
                 return url
+            }
+            if (!url.isNullOrEmpty()) {
+                MiliLog.warn("NATIVE-SONG 拦截广告/不匹配地址 编号=$musicno 源=$host url=${url.take(120)}")
             }
             lastDetail = when {
                 url.isNullOrEmpty() -> "no-url"
