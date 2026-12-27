@@ -64,8 +64,15 @@
         <div class="search-mode" role="group" aria-label="搜索方式">
           <button type="button" data-search-mode="song" class="active">歌曲</button>
           <button type="button" data-search-mode="singer">歌手</button>
+          <button type="button" data-search-mode="lyric">歌词</button>
         </div>
-        <form id="searchForm" class="search-box"><span class="search-icon"></span><input id="query" autocomplete="off" placeholder="输入歌曲名或拼音"><button type="submit">搜索</button></form>
+        <div class="search-wrap">
+          <div class="search-bar-row">
+            <button id="exitSearchFocus" type="button" class="focus-back hidden" aria-label="返回">←</button>
+            <form id="searchForm" class="search-box"><span class="search-icon"></span><input id="query" autocomplete="off" placeholder="输入歌名、拼音或一句歌词"><button id="clearQuery" type="button" class="clear-btn hidden" aria-label="清空">×</button><button type="submit">搜索</button></form>
+          </div>
+          <div id="suggestBox" class="suggest-box hidden" role="listbox" aria-label="实时搜索推荐"></div>
+        </div>
         <div id="searchResultBlock" class="search-result-block hidden">
           <div class="block-title"><h3 id="resultTitle">歌手搜索结果</h3><span id="resultSummary"></span></div>
           <div id="results" class="list"></div><button id="more" class="more hidden">加载更多歌曲</button>

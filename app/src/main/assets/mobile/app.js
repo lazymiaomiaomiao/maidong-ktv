@@ -5,6 +5,7 @@ const uiState = {
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: "",
+  suggestAbort: null, suggestTimer: 0,
   queueSig: "", queueRefreshing: false
 };
 
@@ -56,10 +57,13 @@ function songRow(song, queue = false, current = false, index = 0, ranking = fals
   } else if (!queue) {
     actions = '<button class="order">点歌</button>';
   }
+  const lyricHtml = !queue && song.lyricSnippet
+    ? `<div class="lyric-hit">“${escapeHtml(song.lyricSnippet)}”</div>`
+    : "";
   return `<div class="song${queue && !current ? " queue-song" : ""}${ranking && index < 3 ? " podium" : ""}" data-id="${escapeHtml(song.id)}">
     <div class="song-main">
       <div class="song-index">${number}</div>
-      <div class="info">${current ? '<span class="playing">正在播放</span>' : ""}<b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.singer)}${song.language ? " · " + escapeHtml(song.language) : ""}</p></div>
+      <div class="info">${current ? '<span class="playing">正在播放</span>' : ""}<b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.singer)}${song.language ? " · " + escapeHtml(song.language) : ""}</p>${lyricHtml}</div>
       ${!queue ? actions : ""}
     </div>
     ${queue && !current ? actions : ""}
@@ -222,11 +226,91 @@ async function updateAudio(values) {
   } catch (error) { toast(error.message); }
 }
 
+function enterSearchFocus() {
+  if (!$("#search")?.classList.contains("active")) return;
+  document.body.classList.add("search-focus");
+  $("#exitSearchFocus")?.classList.remove("hidden");
+  window.scrollTo(0, 0);
+}
+
+function exitSearchFocus() {
+  document.body.classList.remove("search-focus");
+  $("#exitSearchFocus")?.classList.add("hidden");
+  hideSuggest();
+  $("#query")?.blur();
+}
+
+function hideSuggest() {
+  const box = $("#suggestBox");
+  if (box) { box.classList.add("hidden"); box.innerHTML = ""; }
+  if (uiState.suggestTimer) { window.clearTimeout(uiState.suggestTimer); uiState.suggestTimer = 0; }
+  if (uiState.suggestAbort) { uiState.suggestAbort.abort(); uiState.suggestAbort = null; }
+}
+
+function highlightMatch(text, keyword) {
+  const raw = String(text ?? "");
+  const q = String(keyword ?? "").trim();
+  if (!q) return escapeHtml(raw);
+  const idx = raw.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return escapeHtml(raw);
+  return escapeHtml(raw.slice(0, idx)) +
+    `<em class="hl">${escapeHtml(raw.slice(idx, idx + q.length))}</em>` +
+    escapeHtml(raw.slice(idx + q.length));
+}
+
+async function fetchSuggest(keyword) {
+  const q = keyword.trim();
+  if (!q) { hideSuggest(); return; }
+  if (uiState.suggestAbort) uiState.suggestAbort.abort();
+  uiState.suggestAbort = new AbortController();
+  const signal = uiState.suggestAbort.signal;
+  try {
+    const data = await api(`/api/v1/suggest?q=${encodeURIComponent(q)}`, { signal });
+    if ($("#query").value.trim() !== q) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const box = $("#suggestBox");
+    if (!box) return;
+    if (!items.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    box.innerHTML = items.map((item) => {
+      const badge = item.tag
+        ? `<span class="s-tag ${escapeHtml(item.badgeType || "")}">${escapeHtml(item.tag)}</span>`
+        : "";
+      const sub = item.subtitle ? `<span class="s-sub">${escapeHtml(item.subtitle)}</span>` : "";
+      return `<button type="button" class="suggest-item" data-sq="${escapeHtml(item.searchQuery || item.text)}" data-st="${escapeHtml(item.searchType || "song")}">
+        <span class="s-ico">⌕</span>
+        <span class="s-main"><span class="s-text">${highlightMatch(item.text, q)}</span>${badge}</span>
+        ${sub}
+      </button>`;
+    }).join("");
+    box.classList.remove("hidden");
+  } catch (_) {
+    // 输入中断或网络波动静默忽略，不打扰打字体验
+  }
+}
+
+function setSearchMode(mode, clearInput = true) {
+  uiState.searchMode = mode;
+  $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item.dataset.searchMode === mode));
+  $("#query").placeholder = mode === "lyric"
+    ? "输入一句歌词，如：我每天都"
+    : mode === "singer" ? "输入歌手名或拼音" : "输入歌名、拼音或一句歌词";
+  if (clearInput) {
+    $("#query").value = "";
+    $("#clearQuery")?.classList.add("hidden");
+    $("#results").innerHTML = "";
+    $("#searchResultBlock").classList.add("hidden");
+    $("#more").classList.add("hidden");
+    hideSuggest();
+    $("#query").focus();
+  }
+}
+
 async function search(reset = true) {
+  exitSearchFocus();
   if (reset) {
     const nextQuery = $("#query").value.trim();
     if (!nextQuery) {
-      toast(`请输入${uiState.searchMode === "singer" ? "歌手" : "歌曲"}名称`);
+      toast(uiState.searchMode === "lyric" ? "请输入一句歌词" : `请输入${uiState.searchMode === "singer" ? "歌手" : "歌曲"}名称`);
       $("#query").focus();
       return;
     }
@@ -241,7 +325,9 @@ async function search(reset = true) {
     uiState.searchKey = key;
     $("#results").innerHTML = "";
     $("#searchResultBlock").classList.remove("hidden");
-    $("#resultTitle").textContent = uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
+    $("#resultTitle").textContent = uiState.searchMode === "lyric"
+      ? "歌词搜索结果"
+      : uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
     $("#resultSummary").textContent = `正在搜索“${uiState.query}”`;
     $("#more").classList.add("hidden");
     if (uiState.searchAbort) uiState.searchAbort.abort();
@@ -251,7 +337,15 @@ async function search(reset = true) {
   const requestedPage = uiState.page;
   uiState.busy = true;
   try {
-    const data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=${requestedPage}&pageSize=20`, { signal });
+    let data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=${requestedPage}&pageSize=20`, { signal });
+    // 在默认「歌曲」模式下直接输入歌词按搜索且本地歌名无命中时，自动无感转歌词反查！
+    if (reset && uiState.searchMode === "song" && (!data.songs || !data.songs.length) && uiState.query.length >= 3) {
+      const lyricData = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=lyric&page=1&pageSize=20`, { signal });
+      if (lyricData.songs && lyricData.songs.length) {
+        data = lyricData;
+        $("#resultTitle").textContent = "按歌词为你找到";
+      }
+    }
     const rows = (data.songs || []).map((song, index) => songRow(song, false, false, (requestedPage - 1) * 20 + index)).join("");
     if (rows) $("#results").insertAdjacentHTML("beforeend", rows);
     else if (reset) $("#results").innerHTML = '<div class="empty">没有找到相关歌曲<br><small>请更换关键词后重试</small></div>';
@@ -259,7 +353,7 @@ async function search(reset = true) {
     $("#more").classList.toggle("hidden", !data.hasMore);
     uiState.page = requestedPage + 1;
     // 预热下一页: 设备端会把它缓存下来, 用户点「更多」时基本瞬时。
-    if (requestedPage === 1 && data.hasMore) {
+    if (requestedPage === 1 && data.hasMore && uiState.searchMode !== "lyric") {
       window.setTimeout(() => {
         api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=2&pageSize=20`)
           .catch(() => {});
@@ -420,20 +514,24 @@ async function triggerQueueRefresh() {
 }
 
 document.addEventListener("click", async (event) => {
+  if (!event.target.closest(".search-wrap")) hideSuggest();
   const button = event.target.closest("button");
   if (!button) return;
+  if (button.classList.contains("suggest-item")) {
+    const sq = button.dataset.sq || "";
+    const st = button.dataset.st || "song";
+    setSearchMode(st, false);
+    $("#query").value = sq;
+    $("#clearQuery")?.classList.toggle("hidden", !sq);
+    uiState.searchKey = "";
+    search(true);
+    return;
+  }
   if (button.dataset.page) openPage(button.dataset.page);
   if (button.dataset.action) playerAction(button.dataset.action);
   if (button.dataset.vocal) updateAudio({ vocalMode: button.dataset.vocal });
   if (button.dataset.searchMode) {
-    uiState.searchMode = button.dataset.searchMode;
-    $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item === button));
-    $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : "输入歌曲名或拼音";
-    $("#query").value = "";
-    $("#results").innerHTML = "";
-    $("#searchResultBlock").classList.add("hidden");
-    $("#more").classList.add("hidden");
-    $("#query").focus();
+    setSearchMode(button.dataset.searchMode, true);
   }
   const row = button.closest(".song");
   if (row && button.classList.contains("order")) {
@@ -496,6 +594,25 @@ $("#shuffleQueue")?.addEventListener("click", async () => {
 $("#refreshQueue")?.addEventListener("click", () => triggerQueueRefresh());
 
 $("#searchForm").addEventListener("submit", (event) => { event.preventDefault(); search(); });
+$("#query").addEventListener("focus", () => {
+  enterSearchFocus();
+  const val = $("#query").value.trim();
+  if (val) fetchSuggest(val);
+});
+$("#exitSearchFocus")?.addEventListener("click", () => exitSearchFocus());
+$("#query").addEventListener("input", () => {
+  const val = $("#query").value.trim();
+  $("#clearQuery")?.classList.toggle("hidden", !val);
+  if (uiState.suggestTimer) window.clearTimeout(uiState.suggestTimer);
+  if (!val) { hideSuggest(); return; }
+  uiState.suggestTimer = window.setTimeout(() => fetchSuggest(val), 200);
+});
+$("#clearQuery")?.addEventListener("click", () => {
+  $("#query").value = "";
+  $("#clearQuery").classList.add("hidden");
+  hideSuggest();
+  $("#query").focus();
+});
 $("#more").addEventListener("click", () => search(false));
 $("#hotPrev").addEventListener("click", () => loadHot(uiState.hotPage - 1));
 $("#hotNext").addEventListener("click", () => loadHot(uiState.hotPage + 1));

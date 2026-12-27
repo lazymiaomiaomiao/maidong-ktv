@@ -4041,6 +4041,7 @@ class MainActivity : AppCompatActivity() {
             when {
                 method == "GET" && path == "/api/v1/state" -> remoteOk(remoteStateJson())
                 method == "GET" && path == "/api/v1/songs" -> remoteOk(remoteSearchJson(query))
+                method == "GET" && path == "/api/v1/suggest" -> remoteOk(remoteSuggestJson(query))
                 method == "GET" && path == "/api/v1/hot" -> remoteOk(remoteHotJson(query))
                 method == "GET" && path == "/api/v1/queue" -> remoteOk(remoteQueueJson())
                 method == "POST" && path == "/api/v1/queue" -> remoteOrder(JSONObject(body))
@@ -4143,7 +4144,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun remoteSearchJson(query: Map<String, String>): JSONObject {
         val keyword = query["q"].orEmpty().trim()
-        val type = query["type"].orEmpty().lowercase(Locale.ROOT).let { if (it == "song") "song" else "singer" }
+        val rawType = query["type"].orEmpty().lowercase(Locale.ROOT)
+        val type = when (rawType) {
+            "song" -> "song"
+            "lyric" -> "lyric"
+            else -> "singer"
+        }
         val page = (query["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
         val pageSize = (query["pageSize"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
         val offset = (page - 1) * pageSize
@@ -4153,6 +4159,13 @@ class MainActivity : AppCompatActivity() {
             if (System.currentTimeMillis() - at < SEARCH_CACHE_TTL_MS) {
                 runCatching { JSONObject(json) }.getOrNull()?.let { return it }
             }
+        }
+        if (type == "lyric") {
+            val payload = remoteLyricSearchJson(keyword, page, pageSize)
+            if (payload.optBoolean("onlineMatched", false)) {
+                remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
+            }
+            return payload
         }
         val songs = if (library.muse.isAvailable() && keyword.isNotBlank()) {
             if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
@@ -4167,7 +4180,57 @@ class MainActivity : AppCompatActivity() {
             }.drop(offset).take(pageSize + 1).toMutableList()
         }
         val hasMore = songs.size > pageSize
-        val pageSongs = songs.take(pageSize)
+        // 当用户在默认「歌曲」模式输入 ≥4 字的非纯字母长词，且本地歌名结果偏少或最高热度较低时，
+        // 极可能是在输入一句歌词（例如「我做错了什么」→ 实际想找 27 万热度的《犯错》，而非几百热度的同名冷门歌）。
+        // 自动融合歌词反查命中的高热本地金曲，按「匹配度 + 热度降序」同台加权排序！
+        val isLikelyLyricPhrase = type == "song" && page == 1 && keyword.length >= 4 &&
+            keyword.any { it.code >= 128 }
+        val maxLocalHot = songs.maxOfOrNull { it.playCount } ?: 0
+        if (isLikelyLyricPhrase && (songs.size < 5 || maxLocalHot < 50_000)) {
+            data class UnifiedHit(val song: Song, val snippet: String, val score: Int)
+            val merged = LinkedHashMap<String, UnifiedHit>()
+            songs.take(pageSize).forEach { song ->
+                val sc = LyricSearchClient.scoreSongQueryMatch(keyword, song.title, song.singer, song.playCount, song.pinyin)
+                merged[stableId(song)] = UnifiedHit(song, "", sc)
+            }
+            val useMuse = library.muse.isAvailable()
+            val lyricCands = LyricSearchClient.searchLyricQuick(keyword, limit = 10)
+            for (cand in lyricCands) {
+                val localHits = if (useMuse) library.muse.findSongsByTitleFast(cand.normalizedTitle, 6) else emptyList()
+                val best = localHits
+                    .map { s -> s to LyricSearchClient.scoreLyricHitForUnified(cand, s.title, s.singer, s.playCount, keyword) }
+                    .filter { it.second > 0 }
+                    .maxByOrNull { it.second }
+                    ?: continue
+                val (song, score) = best
+                val id = stableId(song)
+                val existing = merged[id]
+                if (existing == null || score > existing.score) {
+                    merged[id] = UnifiedHit(song, cand.snippet, score)
+                }
+            }
+            val ranked = merged.values.sortedByDescending { it.score }.take(pageSize)
+            val array = JSONArray()
+            ranked.forEach { hit ->
+                remoteSongCache[stableId(hit.song)] = hit.song
+                val item = songJson(hit.song)
+                if (hit.snippet.isNotBlank()) item.put("lyricSnippet", hit.snippet)
+                array.put(item)
+            }
+            while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
+            val payload = JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
+                .put("type", type).put("hasMore", hasMore)
+            remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
+            return payload
+        }
+        val pageSongs = if (type == "song" && keyword.isNotBlank()) {
+            // 普通搜歌同样按「匹配度 + KTV 热度降序」加权排序，让热门原唱金曲排在最前
+            songs.take(pageSize).sortedByDescending { song ->
+                LyricSearchClient.scoreSongQueryMatch(keyword, song.title, song.singer, song.playCount, song.pinyin)
+            }
+        } else {
+            songs.take(pageSize)
+        }
         val array = JSONArray()
         pageSongs.forEach { song ->
             remoteSongCache[stableId(song)] = song
@@ -4178,6 +4241,251 @@ class MainActivity : AppCompatActivity() {
             .put("type", type).put("hasMore", hasMore)
         remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
         return payload
+    }
+
+    /**
+     * QQ 音乐同款实时联想推荐（`/api/v1/suggest?q=...`）：
+     * 合并 SmartBox 实时歌词联想（`我每天都 → 我每天都这么的难过 [歌词] 《犯错》`）与本地 `muse.db` 热门歌曲匹配，
+     * 全部按「匹配度 + 热度降序」加权排序。
+     */
+    private fun remoteSuggestJson(query: Map<String, String>): JSONObject {
+        val keyword = query["q"].orEmpty().trim()
+        val array = JSONArray()
+        if (keyword.isEmpty()) {
+            return JSONObject().put("query", "").put("items", array)
+        }
+        val cacheKey = "suggest|$keyword"
+        remoteSearchCache[cacheKey]?.let { (json, at) ->
+            if (System.currentTimeMillis() - at < SEARCH_CACHE_TTL_MS) {
+                runCatching { JSONObject(json) }.getOrNull()?.let { return it }
+            }
+        }
+
+        data class SuggestItem(
+            val text: String,
+            val tag: String,
+            val badgeType: String,
+            val subtitle: String,
+            val searchQuery: String,
+            val searchType: String,
+            val score: Int,
+        )
+
+        val items = ArrayList<SuggestItem>()
+        val useMuse = library.muse.isAvailable()
+
+        // 1) QQ SmartBox 实时联想（~110ms）：提取带《歌名》的歌词联想 + 高热度常规词
+        val smartList = LyricSearchClient.smartSuggest(keyword, limit = 10)
+        var hasSmartLyric = false
+        for (s in smartList) {
+            if (s.isLyric && s.songTitle.isNotEmpty()) {
+                hasSmartLyric = true
+                val normTitle = LyricSearchClient.normalizeTitle(s.songTitle)
+                val localTop = if (useMuse && normTitle.isNotEmpty()) {
+                    library.muse.findSongsByTitleFast(normTitle, 5)
+                        .maxByOrNull { LyricSearchClient.scoreSongQueryMatch(normTitle, it.title, it.singer, it.playCount, it.pinyin) }
+                } else null
+                val localHot = localTop?.playCount ?: 0
+                val localBonus = if (localTop != null) 280 else 0
+                val score = 780 + localBonus + LyricSearchClient.hotnessWeight(localHot, s.onlineScore)
+                items.add(
+                    SuggestItem(
+                        text = s.hint,
+                        tag = "歌词",
+                        badgeType = "lyric",
+                        subtitle = "《${s.songTitle}》",
+                        searchQuery = normTitle.ifEmpty { s.songTitle },
+                        searchType = "song",
+                        score = score,
+                    ),
+                )
+            } else {
+                val score = 300 + LyricSearchClient.hotnessWeight(0, s.onlineScore)
+                items.add(
+                    SuggestItem(
+                        text = s.hint,
+                        tag = "",
+                        badgeType = "hot",
+                        subtitle = "",
+                        searchQuery = s.hint,
+                        searchType = "song",
+                        score = score,
+                    ),
+                )
+            }
+        }
+
+        // 1.5) 当输入 ≥ 4 字中文且 SmartBox 未返回歌词联想时（如「我做错了什么」因存在冷门同名歌被 SmartBox 忽略），
+        // 自动补查 QQ t=7 Top 歌词命中并匹配本地 muse.db 热度，让大热金曲（如 27 万热度的《犯错》）直接上联想前列！
+        if (!hasSmartLyric && keyword.length >= 3 && keyword.any { it.code >= 128 }) {
+            val quickLyrics = LyricSearchClient.searchLyricQuick(keyword, limit = 8)
+            val seenLyricTitles = HashSet<String>()
+            for (cand in quickLyrics) {
+                val norm = cand.normalizedTitle
+                if (norm.isEmpty() || !seenLyricTitles.add(norm.lowercase(Locale.ROOT))) continue
+                val localTop = if (useMuse) {
+                    library.muse.findSongsByTitleFast(norm, 5)
+                        .maxByOrNull { LyricSearchClient.scoreLyricHitForUnified(cand, it.title, it.singer, it.playCount, keyword) }
+                } else null
+                if (localTop == null) continue
+                val score = LyricSearchClient.scoreLyricHitForUnified(
+                    cand,
+                    localTop.title,
+                    localTop.singer,
+                    localTop.playCount,
+                    keyword,
+                )
+                val displayText = cand.snippet.ifBlank { keyword }
+                items.add(
+                    SuggestItem(
+                        text = displayText,
+                        tag = "歌词",
+                        badgeType = "lyric",
+                        subtitle = "《$norm》",
+                        searchQuery = norm,
+                        searchType = "song",
+                        score = score,
+                    ),
+                )
+            }
+        }
+
+        // 2) 本地 muse.db 热门匹配歌曲（走 name_trim 索引 <2ms，打字联想绝不卡顿）
+        val localSongs = if (useMuse) {
+            library.muse.findSongsByTitleFast(keyword, 8)
+        } else {
+            library.allSongs().asSequence()
+                .filter { isVisibleSong(it) && (it.title + " " + it.pinyin).contains(keyword, true) }
+                .take(8)
+                .toList()
+        }
+        val seenLocalTitles = HashSet<String>()
+        for (song in localSongs) {
+            val norm = LyricSearchClient.normalizeTitle(song.title)
+            val singer = song.singer.orEmpty()
+            val dedup = "${norm.lowercase(Locale.ROOT)}|${LyricSearchClient.primarySinger(singer).lowercase(Locale.ROOT)}"
+            if (!seenLocalTitles.add(dedup)) continue
+            val score = LyricSearchClient.scoreSongQueryMatch(keyword, song.title, singer, song.playCount, song.pinyin)
+            items.add(
+                SuggestItem(
+                    text = song.title.orEmpty(),
+                    tag = "歌曲",
+                    badgeType = "song",
+                    subtitle = singer,
+                    searchQuery = norm.ifEmpty { song.title.orEmpty() },
+                    searchType = "song",
+                    score = score,
+                ),
+            )
+        }
+
+        // 3) 全局按「匹配度 + 热度降序」加权排序并去重，取前 8 条
+        val seenText = HashSet<String>()
+        items.sortedByDescending { it.score }.forEach { item ->
+            if (array.length() >= 8) return@forEach
+            val key = "${item.text.lowercase(Locale.ROOT)}|${item.subtitle.lowercase(Locale.ROOT)}"
+            if (seenText.add(key)) {
+                array.put(
+                    JSONObject()
+                        .put("text", item.text)
+                        .put("tag", item.tag)
+                        .put("badgeType", item.badgeType)
+                        .put("subtitle", item.subtitle)
+                        .put("searchQuery", item.searchQuery)
+                        .put("searchType", item.searchType)
+                        .put("score", item.score),
+                )
+            }
+        }
+
+        val payload = JSONObject().put("query", keyword).put("items", array)
+        remoteSearchCache[cacheKey] = payload.toString() to System.currentTimeMillis()
+        return payload
+    }
+
+    /**
+     * 在线歌词反查 + 本地 muse.db 精确匹配（全局按「匹配度 + 热度降序」加权排序）：
+     * 0 额外磁盘占用，合并 SmartBox 歌词直出、QQ t=7 与网易云兜底，优先呈现热门原唱 KTV 版本。
+     */
+    private fun remoteLyricSearchJson(keyword: String, page: Int, pageSize: Int): JSONObject {
+        val array = JSONArray()
+        if (keyword.isBlank()) {
+            return JSONObject().put("songs", array).put("page", page).put("pageSize", pageSize)
+                .put("type", "lyric").put("hasMore", false)
+        }
+        data class ScoredHit(val song: Song, val snippet: String, val score: Int)
+        val bestBySongId = LinkedHashMap<String, ScoredHit>()
+        val candidates = LyricSearchClient.search(keyword, limit = 20)
+        val useMuse = library.muse.isAvailable()
+
+        for (cand in candidates) {
+            val localHits = if (useMuse) {
+                library.muse.findSongsByTitleFast(cand.normalizedTitle, 10)
+            } else {
+                library.allSongs().asSequence()
+                    .filter { isVisibleSong(it) && it.title.orEmpty().contains(cand.normalizedTitle, true) }
+                    .take(12)
+                    .toMutableList()
+            }
+            if (localHits.isEmpty()) continue
+            val scored = localHits
+                .map { song ->
+                    song to LyricSearchClient.scoreLocalMatch(cand, song.title, song.singer, song.playCount, keyword)
+                }
+                .filter { it.second > 0 }
+                .sortedByDescending { it.second }
+            if (scored.isEmpty()) continue
+            val topScore = scored.first().second
+            val takeLimit = if (cand.fromSmartBoxLyric || topScore >= 1300) 3 else 1
+            var taken = 0
+            for ((song, score) in scored) {
+                if (taken >= takeLimit) break
+                if (taken > 0 && score < topScore - 350) break
+                val id = stableId(song)
+                val existing = bestBySongId[id]
+                if (existing == null || score > existing.score) {
+                    bestBySongId[id] = ScoredHit(song, cand.snippet.ifBlank { existing?.snippet.orEmpty() }, score)
+                }
+                taken++
+            }
+        }
+
+        // 若在线反查无命中或暂未联网，兜底按歌名搜一次本地曲库（很多副歌词本身就是歌名）。
+        val onlineMatched = bestBySongId.isNotEmpty()
+        if (!onlineMatched) {
+            val fallbackSongs = if (useMuse) {
+                library.muse.searchSongs(keyword, 0, pageSize)
+            } else {
+                library.allSongs().asSequence()
+                    .filter { isVisibleSong(it) && (it.title + " " + it.pinyin).contains(keyword, true) }
+                    .take(pageSize)
+                    .toMutableList()
+            }
+            fallbackSongs.forEach { song ->
+                val score = LyricSearchClient.scoreSongQueryMatch(keyword, song.title, song.singer, song.playCount, song.pinyin)
+                bestBySongId[stableId(song)] = ScoredHit(song, "", score)
+            }
+        }
+
+        // 全局按「匹配度 + 热度降序」加权排位，让热门金曲稳居前列
+        val ranked = bestBySongId.values.sortedByDescending { it.score }
+        val offset = (page - 1) * pageSize
+        val pageItems = ranked.drop(offset).take(pageSize)
+        val hasMore = ranked.size > offset + pageSize
+        pageItems.forEach { hit ->
+            remoteSongCache[stableId(hit.song)] = hit.song
+            val item = songJson(hit.song)
+            if (hit.snippet.isNotBlank()) item.put("lyricSnippet", hit.snippet)
+            array.put(item)
+        }
+        while (remoteSongCache.size > 500) remoteSongCache.remove(remoteSongCache.keys.first())
+        return JSONObject()
+            .put("songs", array)
+            .put("page", page)
+            .put("pageSize", pageSize)
+            .put("type", "lyric")
+            .put("onlineMatched", onlineMatched)
+            .put("hasMore", hasMore)
     }
 
     private fun remoteHotJson(query: Map<String, String>): JSONObject {
