@@ -4,6 +4,7 @@ local.properties
 **/build/
 app/release/
 *.apk
+*.jks
 /*.png
 /*.xml
 /*.log

@@ -39,10 +39,10 @@ android {
         vectorDrawables.useSupportLibrary = true
     }
 
-    // 签名配置:使用已有的 ktv_keystore.jks
+    // 签名配置:优先使用项目根目录的 ktv_keystore.jks（已在 .gitignore 忽略），兼容上一级目录
     signingConfigs {
         release {
-            storeFile file("../../ktv_keystore.jks")
+            storeFile file("../ktv_keystore.jks").exists() ? file("../ktv_keystore.jks") : file("../../ktv_keystore.jks")
             storePassword "123456"
             keyAlias "ktv"
             keyPassword "123456"
