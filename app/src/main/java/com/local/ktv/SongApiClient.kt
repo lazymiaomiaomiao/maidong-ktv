@@ -26,7 +26,7 @@ object SongApiClient {
         bridge = KtvJsBridge(context)
         // 原生兜底取址通道：复用桥的「干净请求」裸 Socket（与 JS 同一条路，风控表现一致），
         // 但**不依赖 WebView 是否可用** —— 老盒子上 WebView 不可用时唯一能取到地址的路径。
-        SongUrlResolver.install { url -> bridge?.rawCleanGet(url) }
+        SongUrlResolver.install { url, timeoutMs -> bridge?.rawCleanGet(url, timeoutMs) }
         bridge?.init { ok ->
             ready = ok
             // 失败原因由 KtvJsBridge.markUnavailable() 统一上报（只记一次），此处不再重复记日志。
@@ -82,20 +82,33 @@ object SongApiClient {
             return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
         }
         val result = AtomicReference<String?>()
+        val jsCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
         val latch = CountDownLatch(1)
-        bridge.getSongUrl(musicno, resolution, h265) { url -> result.set(url); latch.countDown() }
-        // JS 需要覆盖主/备节点和最多 3 次设备重试；略长于桥内 180 秒总超时。
+        bridge.getSongUrl(musicno, resolution, h265) { url ->
+            result.set(url)
+            jsCompleted.set(true)
+            latch.countDown()
+        }
+        // JS 需要覆盖多源池；超时后回退原生解析器。
         try {
-            latch.await(185, TimeUnit.SECONDS)
+            latch.await(120, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        // 校验 JS 返回地址是否可信（拦截广告/演示替换片）；不通过或超时则回退原生解析器与 DB。
+        // 校验 JS 返回地址是否可信（拦截广告/演示替换片）；
+        // 仅当 JS 桥超时未完成时才回退原生解析器，避免对同一源池重复轮询两次白等。
         val jsUrl = result.get()?.takeIf { AdVideoFilter.isTrustedSongUrl(it, musicno) }
-        val url = jsUrl ?: resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        val url = when {
+            jsUrl != null -> jsUrl
+            !jsCompleted.get() -> resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+            else -> fetchFromDb(musicno)
+        }
         if (url != null) {
             // 成功取到歌曲 URL → 歌曲源窗口已恢复/未到期, 复位到期提示状态。
             Eac19WindowGuard.noteUrlOk()
+        } else if (bridge.sawRisk403InLastRun || SongUrlResolver.sawRisk403InLastRun) {
+            // 全部源都失败且本轮触发了 403 风控 → 弹出出口 IP 限流提示。
+            Eac19WindowGuard.noteRiskBlocked()
         }
         return url
     }
@@ -139,6 +152,16 @@ object SongApiClient {
     @JvmStatic
     fun resetSourceSession() {
         bridge?.resetApiSession()
+    }
+
+    /** 将最近一次返回失效/不可播地址的源沉底，便于重试立即切下一个备用源。 */
+    @JvmStatic
+    fun demoteLastSource() {
+        val host = lastSongSourceHost()
+        if (host.isNotBlank()) {
+            bridge?.demoteSource(host)
+            SongUrlResolver.demoteHost(host)
+        }
     }
 
     /** 最近一次取址命中的源：优先 JS 上报，其次原生兜底记录（供远程日志的「请求源=」）。 */

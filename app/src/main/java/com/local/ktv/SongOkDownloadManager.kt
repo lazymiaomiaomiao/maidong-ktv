@@ -416,7 +416,15 @@ object SongOkDownloadManager {
         progress[key] = 0
         callback?.onDownloadProgress(song, 0)
         song.downloadUrl = null
-        SongApiClient.clearTokenCache()
+        // 若是目标 CDN 403/404/410 或下载了异常文件，将当前源沉底以便立即切备用源；
+        // 避免 clearTokenCache 重置源序后又重新打到同一个坏源。
+        val isDeadSource = reason.contains("403") || reason.contains("404") ||
+            reason.contains("410") || reason.contains("file too small") || reason.contains("decrypt")
+        if (isDeadSource) {
+            SongApiClient.demoteLastSource()
+        } else {
+            SongApiClient.clearTokenCache()
+        }
         io.execute {
             Thread.sleep((attempt * 750L).coerceAtMost(2_250L))
             val url = runCatching { buildDownloadUrl(song, forceRefresh = true) }.getOrDefault("")

@@ -25,10 +25,16 @@
     SDK_KEY: '19042303a8374f67ae3fe1e25c97936f',
     VN:      '4.100.5.11121504',
     VER:     '4',
-    // 实测可用的双真源（已剔除失效源及广告替换源；运行时按可用性自动排序）。
+    // 多源备用池（运行时按可用性自动排序：成功置顶、失效/广告源立即沉底）。
     HOSTS:   [
-      'http://zk.ktv1.top:6677',
+      'http://e.ac19.cn',
+      'http://w345.my',
       'http://desktok.top',
+      'http://zk.ktv1.top:6677',
+      'http://w.w345.my',
+      'http://mm.kk456.top',
+      'http://b.sktv.top',
+      'http://z.w345.my',
     ],
     MWS:     'https://mws.cherryonline.cn',
     RSA_PUBKEY: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAucL0oFErd7REM6TSNa3EZdN1YaOs4J1eCybLPyoQ9ru3q1HU67agC9FzhrCG/RvAQUya5iPmQ8Caed05vqcCVcyJChmkSOGQ7DVShe2rGuTMNlpoRV6UzfcraaVS++7m2K/+kSZJ8OAhhhVuqPruMjsFYpdtstAwvyZT28b+eENwzpp9UHqsooZc7FZ0H8kTbs6XMkw4nIWo+4HoPAhNLEY+xdHvwY6drF/3WDTvsaoMrs73TVQCEEHzZNIz2H/is9VLMnIyOfnfcJi9br78Fj2xHzxu3sAySBOTVLmUMxqYh/g1ox5OXGcW93HJkQLkBi42tFAEkWYlYyl93+jbbQIDAQAB'
@@ -136,9 +142,9 @@
     if (!url || !/^https?:\/\//i.test(url)) return false;
     var lower = String(url).toLowerCase();
     if (lower.indexOf('wb66') >= 0 || lower.indexOf('ac16.vip') >= 0 ||
-        lower.indexOf('r2.dev') >= 0 || lower.indexOf('/ad/') >= 0 ||
-        lower.indexOf('/ad_files/') >= 0 || lower.indexOf('my_ad_video') >= 0 ||
-        lower.indexOf('demo') >= 0) {
+        lower.indexOf('ai679.cn') >= 0 || lower.indexOf('r2.dev') >= 0 ||
+        lower.indexOf('/ad/') >= 0 || lower.indexOf('/ad_files/') >= 0 ||
+        lower.indexOf('my_ad_video') >= 0 || lower.indexOf('demo') >= 0) {
       return false;
     }
     var pathOnly = lower.split('?')[0].split('#')[0];
@@ -307,7 +313,7 @@
       var sign = md5(params + CONFIG.APP_KEY);
       var url = host + '/i.php?' + params + '&sign=' + sign;
       self._log('Getting token: ' + host);
-      return httpGet(url).then(function(resp) {
+      return httpGet(url, 5000).then(function(resp) {
         if (resp.status === 200) {
           var data = parseJsonBody(resp.body);
           if (data.code === 200) {
@@ -345,7 +351,7 @@
         '&time=' + ts +
         '&token=' + token;
       var sign = md5(params + CONFIG.SDK_KEY);
-      return httpGet(host + '/music/do.php?' + params + '&sign=' + sign).then(function(resp) {
+      return httpGet(host + '/music/do.php?' + params + '&sign=' + sign, 10000).then(function(resp) {
         if (resp.status !== 200) {
           return {code: null, data: '', httpStatus: resp.status};
         }
@@ -375,12 +381,17 @@
         if (lsi >= lsValues.length || state.hostOk) return Promise.resolve(null);
         var ls = lsValues[lsi];
         return self._fetchSongUrl(host, musicno, token, ls, resolution, h265).then(function(data) {
-          // token 恒定不变; do.php 403"检测到异常行为"是风控限流, 与 token 过期无关。
-          // 失败时同 token 短退避重试一次, 不再清 token 重取 i.php。
+          // 403/404/410 或明确拒绝时不再原地空等 3 秒，立即切下一个备用源。
           if (data.code !== 200) {
-            state.hostDetail = 'do.php code=' + data.code + ' http=' + (data.httpStatus || 0);
-            self._log(state.hostDetail + ' for ' + musicno + ' ls=' + ls + '; retry once with same token');
-            return sleep(3000).then(function() {
+            var httpStatus = Number(data.httpStatus || 0);
+            state.hostDetail = 'do.php code=' + data.code + ' http=' + httpStatus;
+            if (httpStatus === 403 || Number(data.code) === 403 ||
+                httpStatus === 404 || httpStatus === 410 || Number(data.code) === -1) {
+              self._log(state.hostDetail + ' for ' + musicno + ' on ' + host + '; rotate source immediately');
+              return data;
+            }
+            self._log(state.hostDetail + ' for ' + musicno + ' ls=' + ls + '; short retry once');
+            return sleep(800).then(function() {
               return self._fetchSongUrl(host, musicno, token, ls, resolution, h265);
             });
           }

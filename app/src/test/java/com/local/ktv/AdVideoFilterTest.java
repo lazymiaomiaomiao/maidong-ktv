@@ -33,6 +33,8 @@ public final class AdVideoFilterTest {
     public void rejectsAdHostEvenWithMatchingName() {
         assertFalse(AdVideoFilter.isTrustedSongUrl("http://gz.ac16.vip/ad/7303235.ts", "7303235"));
         assertFalse(AdVideoFilter.isTrustedSongUrl("http://cdn.ac16.vip/x/7303235.ts", "7303235"));
+        assertFalse(AdVideoFilter.isTrustedSongUrl("http://sk.ai679.cn:6677/1085.ts", "7332835"));
+        assertFalse(AdVideoFilter.isTrustedSongUrl("http://sk.ai679.cn:6677/7332835.ts", "7332835"));
     }
 
     /** 广告文件名的经典形态：非数字名字，旧规则的正则匹配不到。 */

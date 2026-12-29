@@ -11,6 +11,7 @@ import java.util.Locale
 object AdVideoFilter {
     private val BLOCKED_HOST_SUFFIXES = listOf(
         "ac16.vip",
+        "ai679.cn",
         "wb66.cn",
         "r2.dev",
     )

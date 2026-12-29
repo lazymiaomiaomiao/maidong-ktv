@@ -37,19 +37,20 @@ object SongUrlResolver {
     private const val SDK_KEY = "19042303a8374f67ae3fe1e25c97936f"
     private const val VER = "2.0"
     private const val VN = "4.1.3.03281430"
-    private const val TIMEOUT_MS = 8_000
-
-    private val DEFAULT_HOSTS = listOf(
-        "http://zk.ktv1.top:6677",
-        "http://desktok.top",
-    )
+    private const val TOKEN_TIMEOUT_MS = 5_000
+    private const val DO_TIMEOUT_MS = 10_000
 
     /** 运行时源优先级（与 JS 一样：解析失败的源沉到队尾）。 */
-    private val hostOrder: MutableList<String> = Collections.synchronizedList(DEFAULT_HOSTS.toMutableList())
+    private val hostOrder: MutableList<String> =
+        Collections.synchronizedList(SongSourceConfig.DEFAULT_HOSTS.toMutableList())
 
-    @Volatile private var fetch: ((String) -> String?)? = null
+    @Volatile private var fetch: ((String, Int) -> String?)? = null
 
     @Volatile private var sn: String = KtvJsBridge.DEVICE_SN
+
+    @Volatile
+    var sawRisk403InLastRun: Boolean = false
+        private set
 
     /**
      * 最近一次取址命中的源 host。
@@ -65,9 +66,18 @@ object SongUrlResolver {
      * @param fetch 干净的 HTTP GET（应传 [KtvJsBridge.rawCleanGet]）；
      *              入参 url，返回 `{"status":..,"body":..,"error":..}` 的 JSON 字符串。
      */
-    fun install(fetch: (String) -> String?) {
+    fun install(fetch: (String, Int) -> String?) {
         this.fetch = fetch
-        Log.i(TAG, "native song url resolver installed (${DEFAULT_HOSTS.size} hosts)")
+        val configured = SongSourceConfig.effectiveHosts()
+        synchronized(hostOrder) {
+            hostOrder.clear()
+            hostOrder.addAll(configured)
+        }
+        Log.i(TAG, "native song url resolver installed (${configured.size} hosts)")
+    }
+
+    fun demoteHost(host: String) {
+        if (host.isNotBlank()) demote(host)
     }
 
     private fun demote(host: String) {
@@ -99,6 +109,7 @@ object SongUrlResolver {
         }
         val mac = runCatching { DeviceMac.effective() }.getOrDefault(sn)
         val startedAt = System.currentTimeMillis()
+        sawRisk403InLastRun = false
         val hosts = synchronized(hostOrder) { hostOrder.toList() }
         var lastDetail = "no-source"
 
@@ -145,11 +156,11 @@ object SongUrlResolver {
 
     // ─── 协议实现 ───────────────────────────────────────
 
-    private fun fetchToken(channel: (String) -> String?, host: String, mac: String): String? {
+    private fun fetchToken(channel: (String, Int) -> String?, host: String, mac: String): String? {
         val ts = System.currentTimeMillis() / 1000
         val params = "appid=$APP_ID&mac=${mac}_$sn&sn=$sn&time=$ts&ver=$VER&vn=$VN"
         val sign = md5(params + APP_KEY)
-        val json = getJson(channel, "$host/i.php?$params&sign=$sign") ?: return null
+        val json = getJson(channel, "$host/i.php?$params&sign=$sign", TOKEN_TIMEOUT_MS) ?: return null
         if (json.optInt("code") != 200) {
             MiliLog.warn("NATIVE-SONG token 失败 源=$host code=${json.optInt("code")} msg=${json.optString("msg")}")
             return null
@@ -158,7 +169,7 @@ object SongUrlResolver {
     }
 
     private fun fetchSongUrl(
-        channel: (String) -> String?,
+        channel: (String, Int) -> String?,
         host: String,
         mac: String,
         musicno: String,
@@ -171,9 +182,10 @@ object SongUrlResolver {
         val params = "appid=$APP_ID&device=${mac}_$sn&ish265=${if (h265) "1" else "0"}&ls=1" +
             "&musicno=$musicno&resolution=$resolution&sn=$sn&time=$ts&token=$token"
         val sign = md5(params + SDK_KEY)
-        val json = getJson(channel, "$host/music/do.php?$params&sign=$sign") ?: return null
+        val json = getJson(channel, "$host/music/do.php?$params&sign=$sign", DO_TIMEOUT_MS) ?: return null
         val code = json.optInt("code")
         if (code != 200) {
+            if (code == 403) sawRisk403InLastRun = true
             MiliLog.warn("NATIVE-SONG do.php 源=$host code=$code msg=${json.optString("msg")}")
             return null
         }
@@ -181,10 +193,13 @@ object SongUrlResolver {
     }
 
     /** 解析 request() 的信封 `{status, body, error}`，再把 body 解析为 JSON。 */
-    private fun getJson(channel: (String) -> String?, url: String): JSONObject? {
-        val raw = channel(url) ?: return null
+    private fun getJson(channel: (String, Int) -> String?, url: String, timeoutMs: Int): JSONObject? {
+        val raw = channel(url, timeoutMs) ?: return null
         val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val status = envelope.optInt("status")
+        if (status == 403 && url.contains("/music/do.php")) {
+            sawRisk403InLastRun = true
+        }
         if (status !in 200..299) {
             MiliLog.warn(
                 "NATIVE-SONG HTTP $status ${runCatching { java.net.URI(url).host }.getOrNull()} " +
@@ -194,7 +209,12 @@ object SongUrlResolver {
         }
         val body = envelope.optString("body")
         if (body.isBlank()) return null
-        return runCatching { JSONObject(body) }.getOrElse {
+        val start = body.indexOf('{')
+        if (start < 0) {
+            MiliLog.warn("NATIVE-SONG 响应非 JSON: ${body.take(120)}")
+            return null
+        }
+        return runCatching { JSONObject(body.substring(start)) }.getOrElse {
             MiliLog.warn("NATIVE-SONG 响应非 JSON: ${body.take(120)}")
             null
         }

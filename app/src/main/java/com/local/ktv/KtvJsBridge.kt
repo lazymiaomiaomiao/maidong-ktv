@@ -92,6 +92,11 @@ class KtvJsBridge(context: Context) {
     var lastSongSourceHost: String = ""
         private set
 
+    /** 本轮取址期间是否遇到 do.php 403 风控（仅当全部源耗尽时才触发弹窗提示）。 */
+    @Volatile
+    var sawRisk403InLastRun: Boolean = false
+        private set
+
     /** 必须最终在主线程创建 WebView；可从任意线程调用。 */
     fun init(callback: (Boolean) -> Unit) {
         mainHandler.post {
@@ -230,6 +235,17 @@ class KtvJsBridge(context: Context) {
         }
     }
 
+    /** 将下载阶段报错（403/404/坏文件）的源沉底，避免重试又命中同一个坏源。 */
+    fun demoteSource(host: String) {
+        val view = webView
+        if (host.isBlank() || !ready || destroyed || view == null) return
+        val js = "(function(){try{if(window.api&&typeof window.api.demoteSource==='function'){window.api.demoteSource(${JSONObject.quote(host)});}}catch(e){}})()"
+        mainHandler.post {
+            runCatching { view.evaluateJavascript(js, null) }
+                .onFailure { Log.w(TAG, "demoteSource failed for $host", it) }
+        }
+    }
+
     fun getSongUrl(
         musicNo: String,
         resolution: String,
@@ -240,8 +256,10 @@ class KtvJsBridge(context: Context) {
             callback(null)
             return
         }
+        sawRisk403InLastRun = false
         val requestId = UUID.randomUUID().toString()
         callbacks[requestId] = callback
+        val hostsJson = org.json.JSONArray(SongSourceConfig.effectiveHosts()).toString()
         val script = """
             (function() {
               var requestId = ${JSONObject.quote(requestId)};
@@ -261,7 +279,7 @@ class KtvJsBridge(context: Context) {
                     window.KtvApiConfig.VER = '2.0';
                     window.KtvApiConfig.VN = '4.1.3.03281430';
                   }
-                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, maxDeviceRetries: 0, debug: true});
+                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, hosts: $hostsJson, maxDeviceRetries: 0, debug: true});
                   var _regen = window.api.regenerateDevice;
                   window.api.regenerateDevice = function() {
                     _regen.call(window.api);
@@ -395,16 +413,16 @@ class KtvJsBridge(context: Context) {
             // 任何 HTTP 状态(200/403 等)都直接用裸 Socket 结果,不再用 HttpURLConnection
             // 补发第二次(限流时补发只会双倍放大请求量,加速被源限流)。
             val raw = rawRequest(method, url, body, headersJson, timeoutMs)
-            val status = runCatching { JSONObject(raw).optInt("status") }.getOrDefault(0)
+            val parsedRaw = runCatching { JSONObject(raw) }.getOrNull()
+            val status = parsedRaw?.optInt("status") ?: 0
             if (status > 0) {
                 // 远程日志: 风控/服务端错误(403/5xx)实时上报, 便于排查间歇性点歌失败。
                 if (status == 403 || status >= 500) {
                     MiliLog.error("HTTP-$status $method $url")
                 }
-                // 歌曲源试用窗口/风控到期: 对陌生出口 IP 可能返回 403"检测到异常行为",
-                // 换公网 IP 恢复。通知 UI 弹一次提示引导换 IP。
-                if (status == 403 && url.contains("/music/do.php")) {
-                    Eac19WindowGuard.noteRiskBlocked()
+                // 仅记录本轮遇到过 do.php 风控 403，不立即弹窗，避免备用源成功时误打扰。
+                if (url.contains("/music/do.php") && (status == 403 || parsedRaw?.optString("body").orEmpty().contains("\"code\":403"))) {
+                    sawRisk403InLastRun = true
                 }
                 return raw
             }
@@ -490,9 +508,11 @@ class KtvJsBridge(context: Context) {
                 }
                 socket.soTimeout = timeoutMs.coerceIn(1_000, 30_000)
                 val path = if (uri.rawQuery != null) "${uri.rawPath}?${uri.rawQuery}" else uri.rawPath
+                val defaultPort = if (isHttps) 443 else 80
+                val hostHeader = if (port == defaultPort) uri.host else "${uri.host}:$port"
                 val requestText = StringBuilder()
                 requestText.append("$method $path HTTP/1.1\r\n")
-                requestText.append("Host: ${uri.host}\r\n")
+                requestText.append("Host: $hostHeader\r\n")
                 val headers = JSONObject(headersJson.ifBlank { "{}" })
                 headers.keys().forEach { name -> requestText.append("$name: ${headers.optString(name)}\r\n") }
                 val bodyBytes = body?.toByteArray(Charsets.UTF_8)
@@ -516,13 +536,13 @@ class KtvJsBridge(context: Context) {
                         val name = line.substring(0, idx).trim().lowercase(Locale.ROOT)
                         val value = line.substring(idx + 1).trim()
                         if (name == "content-length") contentLength = value.toLongOrNull() ?: -1L
-                        if (name == "transfer-encoding" && value.contains("chunked")) chunked = true
+                        if (name == "transfer-encoding" && value.lowercase(Locale.ROOT).contains("chunked")) chunked = true
                     }
                 }
                 val responseBody = when {
                     chunked -> readChunkedBody(input)
                     contentLength >= 0 -> String(readExact(input, contentLength), Charsets.UTF_8)
-                    else -> input.readBytes().toString(Charsets.UTF_8)
+                    else -> readUntilJsonCompleteOrEof(input)
                 }
                 JSONObject().put("status", status).put("body", responseBody).toString()
             } catch (error: Throwable) {
@@ -572,6 +592,55 @@ class KtvJsBridge(context: Context) {
                 readAsciiLine(input) // 吃掉 chunk 尾部 CRLF
             }
             // ByteArrayOutputStream.toString(Charset) 是 API 33+；低版本用 String(bytes, charset)。
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
+        /**
+         * HTTP/1.1 Keep-Alive 响应未带 Content-Length 且非 chunked 时，直接 readBytes()
+         * 会死等服务端断开直至超时。这里按块读取，一旦凑齐完整顶层 JSON 对象即提前返回。
+         */
+        private fun readUntilJsonCompleteOrEof(input: InputStream): String {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var seenStart = false
+            while (out.size() < 256 * 1024) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                for (i in 0 until n) {
+                    val c = buf[i].toInt().toChar()
+                    if (!seenStart) {
+                        if (c == '{') {
+                            seenStart = true
+                            depth = 1
+                        }
+                        continue
+                    }
+                    if (inString) {
+                        if (escaped) {
+                            escaped = false
+                        } else if (c == '\\') {
+                            escaped = true
+                        } else if (c == '"') {
+                            inString = false
+                        }
+                    } else {
+                        when (c) {
+                            '"' -> inString = true
+                            '{' -> depth++
+                            '}' -> {
+                                depth--
+                                if (depth == 0) {
+                                    return String(out.toByteArray(), Charsets.UTF_8)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return String(out.toByteArray(), Charsets.UTF_8)
         }
     }
