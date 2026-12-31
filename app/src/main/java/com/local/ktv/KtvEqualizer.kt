@@ -85,6 +85,8 @@ object KtvEqualizer {
     private var levels: FloatArray = FloatArray(0)
 
     @Volatile private var cachedCaps: Capabilities? = null
+    @Volatile private var globalMixSupportChecked: Boolean = false
+    @Volatile private var globalMixSupportValue: Boolean = false
 
     private class Entry(val effect: Equalizer) {
         var missingTicks = 0
@@ -108,11 +110,14 @@ object KtvEqualizer {
                 runCatching {
                     (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
                         .generateAudioSessionId()
-                }.getOrDefault(GLOBAL_SESSION)
+                }.getOrDefault(0)
             } else {
-                GLOBAL_SESSION
+                0
             }
-            val caps = probe(probeSession) ?: probe(GLOBAL_SESSION)
+            // 全局混音（会话 0）在 Android 9+ 已废弃；部分电视上创建它会在 libaudioclient 触发
+            // BpBinder::linkToDeath 原生崩溃，所以只在旧系统上把它当探测兜底。
+            val caps = (if (probeSession > 0) probe(probeSession) else null)
+                ?: (if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) probe(GLOBAL_SESSION) else null)
                 ?: Capabilities(FALLBACK_FREQUENCIES, -15f, 15f)
             cachedCaps = caps
             ensureLevelsFor(caps.bandCount)
@@ -139,11 +144,25 @@ object KtvEqualizer {
     }.getOrNull()
 
     /** 本机是否允许挂「全局混音」（会话 0）。 */
-    fun globalMixSupported(): Boolean = runCatching {
-        val eq = Equalizer(0, GLOBAL_SESSION)
-        runCatching { eq.release() }
-        true
-    }.getOrDefault(false)
+    fun globalMixSupported(): Boolean {
+        if (globalMixSupportChecked) return globalMixSupportValue
+        synchronized(this) {
+            if (globalMixSupportChecked) return globalMixSupportValue
+            // 只探测一次并缓存。Android 9+ 的全局混音 Equalizer 已废弃，
+            // 反复创建会触发系统 libaudioclient 的原生崩溃（BpBinder::linkToDeath）。
+            globalMixSupportValue = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                false
+            } else {
+                runCatching {
+                    val eq = Equalizer(0, GLOBAL_SESSION)
+                    runCatching { eq.release() }
+                    true
+                }.getOrDefault(false)
+            }
+            globalMixSupportChecked = true
+            return globalMixSupportValue
+        }
+    }
 
     /** 频段中心频率的短标签，规则同 OpenEQ：1kHz 以下直接显示，以上显示 `3.6K` 形式。 */
     fun bandLabels(caps: Capabilities): List<String> = caps.frequencies.map { freq ->
@@ -281,6 +300,10 @@ object KtvEqualizer {
     }
 
     private fun attach(session: Int) {
+        if (session == GLOBAL_SESSION && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Log.w(TAG, "skip global mix equalizer on API ${Build.VERSION.SDK_INT}")
+            return
+        }
         val existing = effects[session]
         if (existing != null) {
             applyTo(existing.effect)

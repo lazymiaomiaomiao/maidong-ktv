@@ -538,8 +538,8 @@ class MainActivity : AppCompatActivity() {
                 AlertDialog.Builder(this)
                     .setTitle("歌曲源临时受限")
                     .setMessage(
-                        "歌曲源在当前网络(公网 IP)下暂时无法获取新歌播放地址(风控/试用窗口)。\n\n" +
-                            "解决办法：重启光猫/路由器重新拨号更换公网 IP，恢复后即可继续点歌。\n\n" +
+                        "歌曲源在当前网络下暂时无法获取新歌播放地址，自动代理轮换也未找到可用出口。\n\n" +
+                            "请检查设备网络是否正常，稍后再试点歌；应用会在后台自动补充新的代理出口。\n\n" +
                             "已缓存的歌曲不受影响，可正常播放。",
                     )
                     .setPositiveButton("知道了", null)
@@ -3563,8 +3563,13 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showMobileRemoteDialog() }
         }
         val params = FrameLayout.LayoutParams(totalWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.TOP).apply {
-            topMargin = dp(10)
-            rightMargin = dp(12)
+            // 电视 HDMI 普遍有 2%~4% 过扫描(overscan)，原来 10dp/12dp 的边距会被电视外框裁掉。
+            // 这里按物理屏幕宽高的 4.5% 计算安全区(至少 20dp/16dp)，保证二维码在过扫描电视上也完整。
+            val dm = resources.displayMetrics
+            val safeRight = maxOf(dp(20), (dm.widthPixels * 0.045f).toInt())
+            val safeTop = maxOf(dp(16), (dm.heightPixels * 0.045f).toInt())
+            topMargin = safeTop
+            rightMargin = safeRight
         }
         container.addView(box, params)
         box.bringToFront()
@@ -4043,6 +4048,7 @@ class MainActivity : AppCompatActivity() {
                 method == "GET" && path == "/api/v1/songs" -> remoteOk(remoteSearchJson(query))
                 method == "GET" && path == "/api/v1/suggest" -> remoteOk(remoteSuggestJson(query))
                 method == "GET" && path == "/api/v1/hot" -> remoteOk(remoteHotJson(query))
+                method == "GET" && path == "/api/v1/singers" -> remoteOk(remoteSingersJson(query))
                 method == "GET" && path == "/api/v1/queue" -> remoteOk(remoteQueueJson())
                 method == "POST" && path == "/api/v1/queue" -> remoteOrder(JSONObject(body))
                 method == "POST" && path == "/api/v1/queue/shuffle" -> remoteQueueShuffle()
@@ -4144,6 +4150,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun remoteSearchJson(query: Map<String, String>): JSONObject {
         val keyword = query["q"].orEmpty().trim()
+        val singerId = query["singerId"].orEmpty().trim()
         val rawType = query["type"].orEmpty().lowercase(Locale.ROOT)
         val type = when (rawType) {
             "song" -> "song"
@@ -4154,7 +4161,7 @@ class MainActivity : AppCompatActivity() {
         val pageSize = (query["pageSize"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
         val offset = (page - 1) * pageSize
         // 命中缓存: 不再查 1GB 曲库(翻页/重复搜索基本瞬时)。
-        val cacheKey = "$type|$keyword|$page|$pageSize"
+        val cacheKey = "$type|$singerId|$keyword|$page|$pageSize"
         remoteSearchCache[cacheKey]?.let { (json, at) ->
             if (System.currentTimeMillis() - at < SEARCH_CACHE_TTL_MS) {
                 runCatching { JSONObject(json) }.getOrNull()?.let { return it }
@@ -4167,8 +4174,9 @@ class MainActivity : AppCompatActivity() {
             }
             return payload
         }
-        val songs = if (library.muse.isAvailable() && keyword.isNotBlank()) {
-            if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
+        val songs = if (library.muse.isAvailable() && (keyword.isNotBlank() || singerId.isNotEmpty())) {
+            if (type == "singer" && singerId.isNotEmpty()) library.muse.songsBySinger(singerId, offset, pageSize + 1)
+            else if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
             else library.muse.searchSongs(keyword, offset, pageSize + 1)
         } else {
             library.allSongs().asSequence().filter { song ->
@@ -4509,6 +4517,47 @@ class MainActivity : AppCompatActivity() {
             .put("hasPrevious", page > 1).put("hasMore", hasMore)
     }
 
+    /** 推荐歌手列表（手机端「歌手」页的圆形头像入口）；点进后按 singerId 拉该歌手的全部歌曲。 */
+    private fun remoteSingersJson(query: Map<String, String>): JSONObject {
+        val limit = (query["limit"]?.toIntOrNull() ?: 12).coerceIn(1, 30)
+        val offset = (query["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val array = JSONArray()
+        if (library.muse.isAvailable()) {
+            val preferred = listOf(
+                "周杰伦", "林俊杰", "陈奕迅", "邓紫棋", "薛之谦", "五月天", "刘德华", "张学友",
+                "王菲", "孙燕姿", "蔡依林", "李荣浩", "周深", "毛不易", "张杰", "王力宏",
+            )
+            val byName = HashMap<String, Array<String?>>()
+            library.muse.singersByExactNames(preferred).forEach { s ->
+                val n = s.getOrNull(1).orEmpty()
+                if (n.isNotBlank()) byName[n] = s
+            }
+            val picked = ArrayList<Array<String?>>()
+            preferred.forEach { n -> byName[n]?.let { picked.add(it) } }
+            if (picked.size < limit) {
+                library.muse.singers(null, null, 0, limit * 3).forEach { s ->
+                    if (picked.size >= limit) return@forEach
+                    val n = s.getOrNull(1).orEmpty()
+                    if (n.isNotBlank() && picked.none { it.getOrNull(1) == n }) picked.add(s)
+                }
+            }
+            picked.drop(offset).take(limit).forEach { singer ->
+                val name = singer.getOrNull(1).orEmpty()
+                if (name.isBlank()) return@forEach
+                array.put(
+                    JSONObject()
+                        .put("id", singer.getOrNull(0).orEmpty())
+                        .put("name", name)
+                        .put("type", singer.getOrNull(2).orEmpty())
+                        .put("area", singer.getOrNull(3).orEmpty())
+                        .put("hotScore", singer.getOrNull(4).orEmpty())
+                        .put("image", singer.getOrNull(5).orEmpty()),
+                )
+            }
+        }
+        return JSONObject().put("singers", array)
+    }
+
     private fun remoteQueueJson(): JSONObject {
         val array = JSONArray()
         orderQueue?.toList()?.forEach { array.put(songJson(it)) }
@@ -4653,11 +4702,17 @@ class MainActivity : AppCompatActivity() {
             return remoteError(400, "BAD_VOLUME", "音量必须在 0 到 100 之间")
         }
         main.post {
-            if (vocal.isNotEmpty()) originalVocal = vocal == "original"
+            val vocalChanged = vocal.isNotEmpty()
+            if (vocalChanged) originalVocal = vocal == "original"
             music?.let { musicVolume = it }
             mic?.let { micVolume = it }
             applyPlaybackMode()
             playerController?.setVocalMode(originalVocal)
+            if (vocalChanged) {
+                // 手机端切换原唱/伴唱时，电视端弹一次当前模式提示（与遥控器切换保持一致）。
+                showPlaybackModeNotice(if (originalVocal) "原唱" else "伴唱")
+                textVocalMode?.setText(vocalActionText())
+            }
             saveState()
             remoteStateVersion++
         }
@@ -6434,7 +6489,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applySelectedAudioTrack(): Boolean {
-        val selected = player?.selectAudioTrack(originalVocal) == true
+        val accomp = currentSong?.accomp ?: 2
+        val selected = player?.selectAudioTrack(originalVocal, accomp) == true
         if (selected) status?.text = if (originalVocal) "已选择原唱音轨" else "已选择伴唱音轨"
         return selected
     }
@@ -6553,7 +6609,7 @@ class MainActivity : AppCompatActivity() {
                     return@setOnPreparedListener
                 }
                 if (candidate.audioTrackCount() < 2 ||
-                    !candidate.selectAudioTrack(!embeddedMainTrackOriginal)
+                    !candidate.selectAudioTrack(!embeddedMainTrackOriginal, song.accomp)
                 ) {
                     Log.w(
                         TAG,

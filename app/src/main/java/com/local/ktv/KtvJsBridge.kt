@@ -412,6 +412,13 @@ class KtvJsBridge(context: Context) {
             // 带任何 UA/Connection/Accept-Encoding 头都会被拒)。裸 Socket 只发 Host+JS 头。
             // 任何 HTTP 状态(200/403 等)都直接用裸 Socket 结果,不再用 HttpURLConnection
             // 补发第二次(限流时补发只会双倍放大请求量,加速被源限流)。
+            // 源站按出口 IP 限流：本机 IP 试用耗尽后 do.php 固定 403。这里把 e.ac19.cn
+            // 的取址请求先交给代理池（自动采集+验证+轮换出口 IP），成功则直接返回；
+            // 代理池不可用时才回退到下面的直连逻辑，行为与旧版一致。
+            if (method == "GET" && body == null && url.contains("/music/do.php")) {
+                val viaPool = runCatching { SourceProxyPool.fetchDoPhp(url, timeoutMs) }.getOrNull()
+                if (viaPool != null) return viaPool
+            }
             val raw = rawRequest(method, url, body, headersJson, timeoutMs)
             val parsedRaw = runCatching { JSONObject(raw) }.getOrNull()
             val status = parsedRaw?.optInt("status") ?: 0

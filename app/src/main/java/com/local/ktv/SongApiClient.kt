@@ -19,10 +19,15 @@ object SongApiClient {
 
     private var bridge: KtvJsBridge? = null
     @Volatile private var ready = false
+    @Volatile private var lastOfficialHost: String = ""
 
     @JvmStatic
     fun init(context: Context) {
         if (bridge != null) return
+        // 取址代理池：e.ac19.cn 等入口按出口 IP 限流，这里初始化自动轮换池。
+        runCatching { SourceProxyPool.init(context) }
+        // 官方取址通道（open.music.ktvdaren.com）：不依赖 WebView 与代理，作为首选。
+        runCatching { OfficialKtvSource.init(context) }
         bridge = KtvJsBridge(context)
         // 原生兜底取址通道：复用桥的「干净请求」裸 Socket（与 JS 同一条路，风控表现一致），
         // 但**不依赖 WebView 是否可用** —— 老盒子上 WebView 不可用时唯一能取到地址的路径。
@@ -57,6 +62,15 @@ object SongApiClient {
             Log.w(TAG, "Synchronous request on main thread; using DB fallback only")
             return fetchFromDb(musicno)
         }
+        lastOfficialHost = ""
+        // 1) 首选官方接口直连（open.music.ktvdaren.com），无需代理，平板/电视/老盒子通用。
+        val officialUrl = runCatching { OfficialKtvSource.resolve(musicno, resolution, h265) }.getOrNull()
+        if (officialUrl != null && AdVideoFilter.isTrustedSongUrl(officialUrl, musicno)) {
+            lastOfficialHost = "open.music.ktvdaren.com"
+            Log.i(TAG, "official source resolved $musicno")
+            return officialUrl
+        }
+        // 2) 官方接口失败时，回退到 JS 多源 + 代理池 + 原生兜底。
         val bridge = bridge ?: return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
         // 已判定本机 WebView 不可用 → 不再每次白等 15 秒，直接用原生通道。
         // （极米 H1S 实测：每次都等满 15 秒，远程日志里每首歌前都有一条「15s 未就绪」。）
@@ -167,5 +181,7 @@ object SongApiClient {
     /** 最近一次取址命中的源：优先 JS 上报，其次原生兜底记录（供远程日志的「请求源=」）。 */
     @JvmStatic
     fun lastSongSourceHost(): String =
-        bridge?.lastSongSourceHost?.takeIf { it.isNotEmpty() } ?: SongUrlResolver.lastHost
+        lastOfficialHost.takeIf { it.isNotEmpty() }
+            ?: bridge?.lastSongSourceHost?.takeIf { it.isNotEmpty() }
+            ?: SongUrlResolver.lastHost
 }

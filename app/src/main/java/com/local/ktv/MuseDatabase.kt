@@ -53,7 +53,9 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()
         val args = mutableListOf<String>()
-        val condition = songKeywordCondition(query, args)
+        // 中文子串搜索限制在最热 3 万首内扫描，避免整张 71 万行表被随机读拖死（电视端）。
+        val condition = if (query.any { it.code >= 128 }) chineseSearchCondition(query, args, "s.")
+            else songKeywordCondition(query, args, tableAlias = "s.")
         val languageCondition = if (!language.isNullOrEmpty() && language != "全部") {
             args += language
             " AND s.lang=?"
@@ -65,7 +67,10 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         return songs(
             "$SONG_SELECT WHERE s.deleted_at IS NULL " +
                 "AND $condition$languageCondition " +
-                "$RECOMMEND_ORDER, s.name ASC LIMIT ? OFFSET ?",
+                // 不要在这里追加 s.name ASC：排序项一旦超出 idx_rec_score 复合索引，
+                // 71 万行中文 LIKE 会退化成全表扫描 + 临时 B-Tree 排序（在电视上可卡数分钟，
+                // 并占住唯一 SQLite 连接导致后续搜歌/联想全部排队超时）。
+                "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
             args.toTypedArray(),
         )
     }
@@ -105,17 +110,18 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return 0
         val args = mutableListOf<String>()
-        val condition = songKeywordCondition(query, args, tableAlias = "")
+        val condition = if (query.any { it.code >= 128 }) chineseSearchCondition(query, args, "s.")
+            else songKeywordCondition(query, args, tableAlias = "s.")
         val languageCondition = if (!language.isNullOrEmpty() && language != "全部") {
             args += language
-            " AND lang=?"
+            " AND s.lang=?"
         } else {
             ""
         }
         // 命中数达上限即提前终止扫描,避免为分页显示对整个歌曲表做完整 COUNT。
         args += SEARCH_COUNT_CAP.toString()
         return count(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM songs WHERE deleted_at IS NULL " +
+            "SELECT COUNT(*) FROM (SELECT 1 FROM songs s WHERE s.deleted_at IS NULL " +
                 "AND $condition$languageCondition LIMIT ?)",
             args.toTypedArray(),
         )
@@ -124,39 +130,28 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
     fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()
-        val singerArgs = mutableListOf<String>()
-        val singerCondition = textKeywordCondition(
-            query,
-            "sg.",
-            listOf("name", "name_cap", "name_full", "name_trim"),
-            singerArgs,
-        )
+        val ids = findSingerIds(query, 30)
+        if (ids.isEmpty()) return mutableListOf()
+        val placeholders = ids.joinToString(",") { "?" }
         return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND EXISTS (" +
-                "SELECT 1 FROM song_singer_relations ssr " +
-                "INNER JOIN singers sg ON sg.id=ssr.singer_id " +
-                "WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND $singerCondition) " +
+            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
+                "SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders)) " +
                 "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
-            (singerArgs + limit.toString() + offset.toString()).toTypedArray(),
+            (ids + limit.toString() + offset.toString()).toTypedArray(),
         )
     }
 
     fun searchSongsBySingerKeywordCount(keyword: String?): Int {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return 0
-        val singerArgs = mutableListOf<String>()
-        val singerCondition = textKeywordCondition(
-            query,
-            "sg.",
-            listOf("name", "name_cap", "name_full", "name_trim"),
-            singerArgs,
-        )
+        val ids = findSingerIds(query, 30)
+        if (ids.isEmpty()) return 0
+        val placeholders = ids.joinToString(",") { "?" }
         return count(
-            "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND EXISTS (" +
-                "SELECT 1 FROM song_singer_relations ssr " +
-                "INNER JOIN singers sg ON sg.id=ssr.singer_id " +
-                "WHERE ssr.song_id=s.id AND sg.deleted_at IS NULL AND $singerCondition)",
-            singerArgs.toTypedArray(),
+            "SELECT COUNT(*) FROM (SELECT 1 FROM songs s WHERE s.deleted_at IS NULL " +
+                "AND s.id IN (SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders)) " +
+                "LIMIT ?)",
+            (ids + SEARCH_COUNT_CAP.toString()).toTypedArray(),
         )
     }
 
@@ -293,6 +288,23 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         )
         appendSingerFilters(sql, args, area, type)
         return count(sql.toString(), args.toTypedArray())
+    }
+
+    /** 按精确歌手名批量取歌手信息（用于手机端「推荐歌手」固定名单，结果按传入顺序由调用方排序）。 */
+    fun singersByExactNames(names: List<String>): MutableList<Array<String?>> {
+        val clean = names.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return mutableListOf()
+        val placeholders = clean.joinToString(",") { "?" }
+        return rows(
+            "SELECT id, name, type, area, hot_score, image FROM singers " +
+                "WHERE deleted_at IS NULL AND name IN ($placeholders)",
+            clean.toTypedArray(),
+        ) { cursor ->
+            arrayOf(
+                cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3),
+                cursor.getInt(4).toString(), resolveSingerImageUrl(cursor.getString(5)),
+            )
+        }
     }
 
     fun songsBySinger(singerId: String, offset: Int, limit: Int): MutableList<Song> = songs(
@@ -597,6 +609,38 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         args,
     )
 
+    /**
+     * 中文搜索条件（电视端 71 万行曲库的防卡死方案）：
+     * 1) 前缀直接走 name_trim 索引（毫秒级，覆盖绝大多数点歌输入）；
+     * 2) 子串只在最热 SEARCH_SUBSTRING_POOL 首范围内做 LIKE，避免整表随机读 + 全量排序
+     *    占住唯一的 SQLite 连接导致手机端搜歌/联想全部超时。
+     */
+    private fun chineseSearchCondition(
+        query: String,
+        args: MutableList<String>,
+        tableAlias: String = "s.",
+    ): String {
+        val trimmed = query.replace(Regex("[\\s\\p{P}，。！？、；：“”‘’（）()\\[\\]【】]+"), "")
+        val prefixKey = if (trimmed.isNotEmpty()) trimmed else query
+        val escaped = prefixKey.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+        args += "$escaped*"
+        args += "%$query%"
+        args += "%$query%"
+        return "(${tableAlias}name_trim GLOB ? OR (${tableAlias}rowid IN " +
+            "(SELECT rowid FROM songs ORDER BY rec_score DESC, local_hot_score DESC, hot_score DESC LIMIT $SEARCH_SUBSTRING_POOL) " +
+            "AND (${tableAlias}name LIKE ? OR ${tableAlias}name_trim LIKE ?)))"
+    }
+
+    private fun findSingerIds(keyword: String, max: Int = 30): List<String> {
+        val pattern = "%$keyword%"
+        val args = arrayOf(pattern, pattern, pattern, pattern, max.toString())
+        return rows(
+            "SELECT id FROM singers WHERE deleted_at IS NULL AND " +
+                "(name LIKE ? OR name_cap LIKE ? OR name_full LIKE ? OR name_trim LIKE ?) LIMIT ?",
+            args,
+        ) { it.getString(0) }.filterNotNull().filter { it.isNotEmpty() }
+    }
+
     private fun textKeywordCondition(
         query: String,
         tableAlias: String,
@@ -654,6 +698,8 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         const val PAGE_SIZE = 10
         /** 搜索结果条数统计上限:达到该值即视为“足够多”,终止 COUNT 扫描以加速检索。 */
         const val SEARCH_COUNT_CAP = 2000
+        /** 中文子串搜索只扫描最热的前 N 首（按推荐分索引顺序），避免电视端全表扫描卡死。 */
+        private const val SEARCH_SUBSTRING_POOL = 30000
         /**
          * 视频根目录。**必须是运行时取值**：存储根由 [AppPaths.init] 在启动时解析，
          * 不能再像以前那样用 `const val` 把 `/storage/emulated/0/...` 编译期内联进去。

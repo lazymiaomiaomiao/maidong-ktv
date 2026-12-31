@@ -2,6 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => document.querySelectorAll(selector);
 const uiState = {
   page: 1, query: "", searchMode: "song", busy: false,
+  singerId: "", singerLoading: false, singerLoaded: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
   visible: true, connected: false, eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: "",
@@ -76,6 +77,7 @@ function openPage(name) {
   $("#" + name)?.classList.add("active");
   if (name === "queue") loadQueue();
   if (name === "search" && !$("#hotList").children.length) loadHot(1);
+  if (name === "search") updateSingerRecommend();
 }
 
 async function refresh() {
@@ -289,11 +291,13 @@ async function fetchSuggest(keyword) {
 }
 
 function setSearchMode(mode, clearInput = true) {
+  uiState.singerId = "";
   uiState.searchMode = mode;
   $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item.dataset.searchMode === mode));
   $("#query").placeholder = mode === "lyric"
     ? "输入一句歌词，如：我每天都"
     : mode === "singer" ? "输入歌手名或拼音" : "输入歌名、拼音或一句歌词";
+  updateSingerRecommend();
   if (clearInput) {
     $("#query").value = "";
     $("#clearQuery")?.classList.add("hidden");
@@ -305,17 +309,51 @@ function setSearchMode(mode, clearInput = true) {
   }
 }
 
+function updateSingerRecommend() {
+  const box = $("#singerRecommend");
+  if (!box) return;
+  const show = uiState.searchMode === "singer";
+  box.classList.toggle("hidden", !show);
+  if (show) loadRecommendedSingers();
+}
+
+async function loadRecommendedSingers() {
+  if (uiState.singerLoading || uiState.singerLoaded) return;
+  const grid = $("#singerGrid");
+  if (!grid) return;
+  uiState.singerLoading = true;
+  try {
+    const data = await api("/api/v1/singers?limit=12");
+    const singers = data.singers || [];
+    uiState.singerLoaded = true;
+    grid.innerHTML = singers.map((singer) => {
+      const name = escapeHtml(singer.name || "");
+      const initial = escapeHtml((singer.name || "?").trim().slice(0, 1));
+      const image = singer.image
+        ? `<img src="${escapeHtml(singer.image)}" alt="${name}" loading="lazy" onerror="this.remove()">`
+        : "";
+      return `<button type="button" class="singer-card" data-singer-id="${escapeHtml(singer.id || "")}" data-singer-name="${name}">` +
+        `<span class="singer-avatar"><span class="singer-initial">${initial}</span>${image}</span>` +
+        `<span class="singer-name">${name}</span><span class="singer-area">${escapeHtml(singer.area || "")}</span></button>`;
+    }).join("") || '<div class="empty compact" style="grid-column:1/-1">暂无推荐歌手</div>';
+  } catch (_) {
+    uiState.singerLoaded = false;
+  } finally {
+    uiState.singerLoading = false;
+  }
+}
+
 async function search(reset = true) {
   exitSearchFocus();
   if (reset) {
     const nextQuery = $("#query").value.trim();
-    if (!nextQuery) {
+    if (!nextQuery && !uiState.singerId) {
       toast(uiState.searchMode === "lyric" ? "请输入一句歌词" : `请输入${uiState.searchMode === "singer" ? "歌手" : "歌曲"}名称`);
       $("#query").focus();
       return;
     }
     // 同一关键词+同一搜索方式且结果已渲染 → 不重复请求设备(设备端也要查 1GB 曲库)。
-    const key = `${uiState.searchMode}|${nextQuery}`;
+    const key = uiState.singerId ? `singer|${uiState.singerId}` : `${uiState.searchMode}|${nextQuery}`;
     if (key === uiState.searchKey && $("#results").childElementCount) {
       $("#searchResultBlock").scrollIntoView({ behavior: "smooth", block: "start" });
       return;
@@ -325,10 +363,12 @@ async function search(reset = true) {
     uiState.searchKey = key;
     $("#results").innerHTML = "";
     $("#searchResultBlock").classList.remove("hidden");
-    $("#resultTitle").textContent = uiState.searchMode === "lyric"
-      ? "歌词搜索结果"
-      : uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
-    $("#resultSummary").textContent = `正在搜索“${uiState.query}”`;
+    $("#resultTitle").textContent = uiState.singerId
+      ? `${nextQuery} 的歌曲`
+      : uiState.searchMode === "lyric"
+        ? "歌词搜索结果"
+        : uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
+    $("#resultSummary").textContent = uiState.singerId ? `正在加载“${nextQuery}”的歌曲` : `正在搜索“${uiState.query}”`;
     $("#more").classList.add("hidden");
     if (uiState.searchAbort) uiState.searchAbort.abort();
     uiState.searchAbort = new AbortController();
@@ -336,8 +376,9 @@ async function search(reset = true) {
   const signal = uiState.searchAbort ? uiState.searchAbort.signal : undefined;
   const requestedPage = uiState.page;
   uiState.busy = true;
+  const singerParam = uiState.singerId ? `&singerId=${encodeURIComponent(uiState.singerId)}` : "";
   try {
-    let data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=${requestedPage}&pageSize=20`, { signal });
+    let data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}${singerParam}&page=${requestedPage}&pageSize=20`, { signal });
     // 在默认「歌曲」模式下直接输入歌词按搜索且本地歌名无命中时，自动无感转歌词反查！
     if (reset && uiState.searchMode === "song" && (!data.songs || !data.songs.length) && uiState.query.length >= 3) {
       const lyricData = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=lyric&page=1&pageSize=20`, { signal });
@@ -355,7 +396,7 @@ async function search(reset = true) {
     // 预热下一页: 设备端会把它缓存下来, 用户点「更多」时基本瞬时。
     if (requestedPage === 1 && data.hasMore && uiState.searchMode !== "lyric") {
       window.setTimeout(() => {
-        api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=2&pageSize=20`)
+        api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}${singerParam}&page=2&pageSize=20`)
           .catch(() => {});
       }, 500);
     }
@@ -593,6 +634,22 @@ $("#shuffleQueue")?.addEventListener("click", async () => {
 });
 $("#refreshQueue")?.addEventListener("click", () => triggerQueueRefresh());
 
+$("#singerGrid")?.addEventListener("click", (event) => {
+  const card = event.target.closest(".singer-card");
+  if (!card) return;
+  const id = card.dataset.singerId || "";
+  const name = card.dataset.singerName || "";
+  if (!id || !name) return;
+  uiState.searchMode = "singer";
+  $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item.dataset.searchMode === "singer"));
+  uiState.singerId = id;
+  uiState.searchKey = "";
+  $("#query").value = name;
+  $("#clearQuery")?.classList.remove("hidden");
+  hideSuggest();
+  search(true);
+  $("#searchResultBlock")?.scrollIntoView({ behavior: "smooth", block: "start" });
+});
 $("#searchForm").addEventListener("submit", (event) => { event.preventDefault(); search(); });
 $("#query").addEventListener("focus", () => {
   enterSearchFocus();
@@ -601,6 +658,7 @@ $("#query").addEventListener("focus", () => {
 });
 $("#exitSearchFocus")?.addEventListener("click", () => exitSearchFocus());
 $("#query").addEventListener("input", () => {
+  uiState.singerId = "";
   const val = $("#query").value.trim();
   $("#clearQuery")?.classList.toggle("hidden", !val);
   if (uiState.suggestTimer) window.clearTimeout(uiState.suggestTimer);

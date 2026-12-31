@@ -56,7 +56,9 @@ class KtvVideoView @JvmOverloads constructor(
     fun stopPlayback() = engine?.stop() ?: Unit
     fun setPlaybackVolume(left: Float, right: Float) = engine?.setVolume(left, right) ?: Unit
     fun setTone(step: Int) = engine?.setTone(step) ?: Unit
-    fun selectAudioTrack(original: Boolean): Boolean = engine?.selectAudioTrack(original) == true
+    @JvmOverloads
+    fun selectAudioTrack(original: Boolean, accomp: Int = 2): Boolean =
+        engine?.selectAudioTrack(original, accomp) == true
     fun audioTrackCount(): Int = engine?.audioTrackCount() ?: 0
 
     /** 当前播放的音频会话 id（供均衡器等音效挂载）；未知返回 0。 */
@@ -265,26 +267,25 @@ class KtvPlaybackEngine(context: Context) {
         }.onFailure { Log.e(TAG, "Cannot apply tone step=$toneStep", it) }
     }
 
-    fun selectAudioTrack(original: Boolean): Boolean = runCatching {
+    @JvmOverloads
+    fun selectAudioTrack(original: Boolean, accomp: Int = 2): Boolean = runCatching {
         val ijk = ijkPlayer
         if (ijk != null) {
             val audioTracks = ijk.trackInfo.indices.filter {
                 ijk.trackInfo[it].trackType == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO
             }
-            if (audioTracks.size < 2) {
-                Log.i(TAG, "audio track switch unavailable tracks=$audioTracks original=$original")
+            val targetTrack = VocalSwitchHelper.targetAudioTrackIndex(audioTracks, original, accomp)
+            if (targetTrack == null) {
+                Log.i(TAG, "audio track switch unavailable tracks=$audioTracks original=$original accomp=$accomp")
                 return@runCatching false
             }
-            // 原版在没有明确轨道索引时按“第一条音轨=原唱、第二条音轨=伴唱”回退。
-            // trackInfo 还可能含有视频轨，所以使用筛选后的音轨顺序。
-            val targetTrack = if (original) audioTracks[0] else audioTracks[1]
             val selectedTrack = ijk.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO)
             if (selectedTrack != targetTrack) {
                 ijk.selectTrack(targetTrack)
             }
             Log.i(
                 TAG,
-                "audio track switch tracks=$audioTracks selected=$selectedTrack target=$targetTrack original=$original",
+                "audio track switch tracks=$audioTracks selected=$selectedTrack target=$targetTrack original=$original accomp=$accomp",
             )
             return@runCatching true
         }
