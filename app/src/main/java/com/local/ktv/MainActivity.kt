@@ -4175,7 +4175,7 @@ class MainActivity : AppCompatActivity() {
             return payload
         }
         val songs = if (library.muse.isAvailable() && (keyword.isNotBlank() || singerId.isNotEmpty())) {
-            if (type == "singer" && singerId.isNotEmpty()) library.muse.songsBySinger(singerId, offset, pageSize + 1)
+            if (type == "singer" && singerId.isNotEmpty()) library.muse.songsBySingerWithCovers(singerId, keyword, offset, pageSize + 1)
             else if (type == "singer") library.muse.searchSongsBySingerKeyword(keyword, offset, pageSize + 1)
             else library.muse.searchSongs(keyword, offset, pageSize + 1)
         } else {
@@ -4530,7 +4530,8 @@ class MainActivity : AppCompatActivity() {
             val byName = HashMap<String, Array<String?>>()
             library.muse.singersByExactNames(preferred).forEach { s ->
                 val n = s.getOrNull(1).orEmpty()
-                if (n.isNotBlank()) byName[n] = s
+                // singersByExactNames 已按热度降序，保留首个主歌手档案，避免被同名低热重复行覆盖。
+                if (n.isNotBlank() && !byName.containsKey(n)) byName[n] = s
             }
             val picked = ArrayList<Array<String?>>()
             preferred.forEach { n -> byName[n]?.let { picked.add(it) } }

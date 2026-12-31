@@ -305,7 +305,12 @@ function setSearchMode(mode, clearInput = true) {
     $("#searchResultBlock").classList.add("hidden");
     $("#more").classList.add("hidden");
     hideSuggest();
-    $("#query").focus();
+    if (mode === "singer") {
+      // 切到「歌手」先直接展示推荐歌手界面，不自动弹搜索框键盘挡住头像网格
+      exitSearchFocus();
+    } else {
+      $("#query").focus();
+    }
   }
 }
 
@@ -330,12 +335,16 @@ async function loadRecommendedSingers() {
       const name = escapeHtml(singer.name || "");
       const initial = escapeHtml((singer.name || "?").trim().slice(0, 1));
       const image = singer.image
-        ? `<img src="${escapeHtml(singer.image)}" alt="${name}" loading="lazy" onerror="this.remove()">`
+        ? `<img src="${escapeHtml(singer.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
         : "";
       return `<button type="button" class="singer-card" data-singer-id="${escapeHtml(singer.id || "")}" data-singer-name="${name}">` +
         `<span class="singer-avatar"><span class="singer-initial">${initial}</span>${image}</span>` +
         `<span class="singer-name">${name}</span><span class="singer-area">${escapeHtml(singer.area || "")}</span></button>`;
     }).join("") || '<div class="empty compact" style="grid-column:1/-1">暂无推荐歌手</div>';
+    // 用 JS 事件替代内联 onerror（严格遵循 CSP script-src 'self'），加载失败平滑回退到首字头像
+    grid.querySelectorAll(".singer-avatar img").forEach((img) => {
+      img.addEventListener("error", () => img.remove());
+    });
   } catch (_) {
     uiState.singerLoaded = false;
   } finally {

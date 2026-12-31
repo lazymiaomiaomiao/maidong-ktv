@@ -131,14 +131,41 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()
         val ids = findSingerIds(query, 30)
-        if (ids.isEmpty()) return mutableListOf()
-        val placeholders = ids.joinToString(",") { "?" }
-        return songs(
-            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
-                "SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders)) " +
+        val direct = if (ids.isEmpty()) {
+            mutableListOf()
+        } else {
+            val placeholders = ids.joinToString(",") { "?" }
+            songs(
+                "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
+                    "SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders)) " +
+                    "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
+                (ids + limit.toString() + offset.toString()).toTypedArray(),
+            )
+        }
+        if (direct.size >= limit) return direct
+        // 部分歌手（如周杰伦）因版权原因主要以「（Cover：周杰伦）」形式入库且歌手列为佚名，
+        // 当直连曲目不足一页时自动衔接 Cover 曲目并支持完整翻页。
+        val directCount = if (offset == 0) direct.size else searchSongsBySingerKeywordCount(query)
+        val coverOffset = (offset - directCount).coerceAtLeast(0)
+        val remaining = limit - direct.size
+        if (remaining <= 0) return direct
+        val coverArgs = mutableListOf("%Cover%$query%")
+        val excludeClause = if (ids.isEmpty()) {
+            ""
+        } else {
+            val placeholders = ids.joinToString(",") { "?" }
+            coverArgs += ids
+            " AND s.id NOT IN (SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders))"
+        }
+        coverArgs += remaining.toString()
+        coverArgs += coverOffset.toString()
+        val covers = songs(
+            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.name LIKE ?$excludeClause " +
                 "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
-            (ids + limit.toString() + offset.toString()).toTypedArray(),
+            coverArgs.toTypedArray(),
         )
+        direct += covers
+        return direct
     }
 
     fun searchSongsBySingerKeywordCount(keyword: String?): Int {
@@ -290,14 +317,15 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         return count(sql.toString(), args.toTypedArray())
     }
 
-    /** 按精确歌手名批量取歌手信息（用于手机端「推荐歌手」固定名单，结果按传入顺序由调用方排序）。 */
+    /** 按精确歌手名批量取歌手信息（同名多行时按热度降序，优先主歌手档案）。 */
     fun singersByExactNames(names: List<String>): MutableList<Array<String?>> {
         val clean = names.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (clean.isEmpty()) return mutableListOf()
         val placeholders = clean.joinToString(",") { "?" }
         return rows(
             "SELECT id, name, type, area, hot_score, image FROM singers " +
-                "WHERE deleted_at IS NULL AND name IN ($placeholders)",
+                "WHERE deleted_at IS NULL AND name IN ($placeholders) " +
+                "ORDER BY local_hot_score DESC, hot_score DESC",
             clean.toTypedArray(),
         ) { cursor ->
             arrayOf(
@@ -313,6 +341,72 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
             "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
         arrayOf(singerId, limit.toString(), offset.toString()),
     )
+
+    /**
+     * 手机端点击推荐歌手时查询该歌手全部曲目：
+     * 1. 自动合并同名歌手多行档案（如王菲/张杰在 singers 表存在多条同名记录）；
+     * 2. 当直接关联曲目不足一页时（如周杰伦直连仅 2 首，其余 150+ 首以 `（Cover：周杰伦）` 入库），
+     *    无缝补充 Cover 曲目并支持完整翻页；对直连曲目充足的歌手零额外扫描开销。
+     */
+    fun songsBySingerWithCovers(
+        singerId: String,
+        singerName: String?,
+        offset: Int,
+        limit: Int,
+    ): MutableList<Song> {
+        val cleanName = singerName?.trim().orEmpty()
+        if (cleanName.isEmpty()) return songsBySinger(singerId, offset, limit)
+        val sameNameIds = stringRows(
+            "SELECT id FROM singers WHERE deleted_at IS NULL AND name=?",
+            arrayOf(cleanName),
+        )
+        val allIds = LinkedHashSet<String>().apply {
+            if (singerId.isNotBlank()) add(singerId)
+            addAll(sameNameIds)
+        }.toList()
+        val placeholders = allIds.joinToString(",") { "?" }
+        val direct = if (allIds.isEmpty()) {
+            mutableListOf()
+        } else {
+            songs(
+                "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.id IN (" +
+                    "SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders)) " +
+                    "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
+                (allIds + limit.toString() + offset.toString()).toTypedArray(),
+            )
+        }
+        if (direct.size >= limit) return direct
+        val directCount = if (offset == 0) {
+            direct.size
+        } else if (allIds.isEmpty()) {
+            0
+        } else {
+            count(
+                "SELECT COUNT(*) FROM songs s WHERE s.deleted_at IS NULL AND s.id IN (" +
+                    "SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders))",
+                allIds.toTypedArray(),
+            )
+        }
+        val coverOffset = (offset - directCount).coerceAtLeast(0)
+        val remaining = limit - direct.size
+        if (remaining <= 0) return direct
+        val coverArgs = mutableListOf("%Cover%$cleanName%")
+        val excludeClause = if (allIds.isEmpty()) {
+            ""
+        } else {
+            coverArgs += allIds
+            " AND s.id NOT IN (SELECT song_id FROM song_singer_relations WHERE singer_id IN ($placeholders))"
+        }
+        coverArgs += remaining.toString()
+        coverArgs += coverOffset.toString()
+        val covers = songs(
+            "$SONG_SELECT WHERE s.deleted_at IS NULL AND s.name LIKE ?$excludeClause " +
+                "$RECOMMEND_ORDER LIMIT ? OFFSET ?",
+            coverArgs.toTypedArray(),
+        )
+        direct += covers
+        return direct
+    }
 
     fun countSongsBySinger(singerId: String): Int = count(
         "SELECT COUNT(*) FROM song_singer_relations ssr INNER JOIN songs s ON s.id=ssr.song_id " +
@@ -573,8 +667,8 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         }.getOrDefault(0)
     }
 
-    private fun stringRows(sql: String): MutableList<String> =
-        rows(sql) { it.getString(0) }.filterNotNull().filter(String::isNotEmpty).toMutableList()
+    private fun stringRows(sql: String, args: Array<String>? = null): MutableList<String> =
+        rows(sql, args) { it.getString(0) }.filterNotNull().filter(String::isNotEmpty).toMutableList()
 
     private fun <T> rows(sql: String, args: Array<String>? = null, mapper: (Cursor) -> T): MutableList<T> {
         val db = database?.takeIf { isAvailable() } ?: return mutableListOf()
