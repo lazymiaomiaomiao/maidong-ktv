@@ -51,11 +51,13 @@ class SongCacheLruManager(private val indexFile: File) {
         cacheDir: File,
         maxBytes: Long = MAX_CACHE_BYTES,
         protectedNames: Set<String> = emptySet(),
+        minFreeBytes: Long = 0L,
         onBeforeDelete: (File) -> Unit = {},
         onDeleted: (File) -> Unit = {},
     ): EvictionReport {
         val files = listCacheFiles(cacheDir)
         var remainingBytes = files.sumOf { it.length() }
+        val startFreeBytes = runCatching { cacheDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
         val existingNames = files.mapTo(HashSet()) { it.name }
 
         val candidates: List<File>
@@ -67,7 +69,7 @@ class SongCacheLruManager(private val indexFile: File) {
                 staleKeys.forEach { accessTimes.remove(it) }
                 indexChanged = true
             }
-            if (remainingBytes <= maxBytes) {
+            if (remainingBytes <= maxBytes && startFreeBytes >= minFreeBytes) {
                 if (indexChanged) persistLocked()
                 return EvictionReport(emptyList(), 0L, remainingBytes)
             }
@@ -79,7 +81,7 @@ class SongCacheLruManager(private val indexFile: File) {
         val deletedFiles = ArrayList<File>()
         var freedBytes = 0L
         for (file in candidates) {
-            if (remainingBytes <= maxBytes) break
+            if (remainingBytes <= maxBytes && startFreeBytes + freedBytes >= minFreeBytes) break
             val size = file.length()
             runCatching { onBeforeDelete(file) }
             if (file.delete()) {

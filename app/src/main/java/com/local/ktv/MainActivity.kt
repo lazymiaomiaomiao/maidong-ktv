@@ -6100,7 +6100,7 @@ class MainActivity : AppCompatActivity() {
             if (extraCallback != null) extraCallback.onDownloadStart(song)
             return
         }
-        if (!storageChecked && isSongCacheOverLimit()) {
+        if (!storageChecked && (isSongCacheOverLimit() || isBelowReservedStorage())) {
             val protectedSnapshot = currentProtectedSongFilenames()
             io.execute {
                 purgeColdDownloadedFiles(protectedSnapshot)
@@ -9811,10 +9811,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun purgeColdDownloadedFiles(protectedOverride: Set<String>? = null): Int {
         val protectedNames = protectedOverride ?: currentProtectedSongFilenames()
+        val minFreeBytes = (reserveStorageGb * 1024.0 * 1024.0 * 1024.0).toLong()
         val report = SongCacheLruManager.defaultInstance().evictIfNeeded(
             cacheDir = downloadedSongDirectory(),
             maxBytes = SongCacheLruManager.MAX_CACHE_BYTES,
             protectedNames = protectedNames,
+            minFreeBytes = minFreeBytes,
             onBeforeDelete = { file ->
                 cleanupSidecars(file)
                 SongFileValidator.forget(file)
@@ -9833,10 +9835,11 @@ class MainActivity : AppCompatActivity() {
             MiliLog.info(
                 String.format(
                     Locale.ROOT,
-                    "LRU-EVICT deleted=%d freed=%.1fMB remaining=%.1fMB/1024MB",
+                    "LRU-EVICT deleted=%d freed=%.1fMB remaining=%.1fMB/1024MB freeAfter=%.1fMB",
                     report.deletedFiles.size,
                     freedMb,
                     remMb,
+                    downloadedSongDirectory().usableSpace / (1024.0 * 1024.0),
                 ),
             )
         }
